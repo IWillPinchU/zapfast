@@ -1190,13 +1190,17 @@ fn newest_device_preferences(
     })
 }
 
-fn newest_download_destinations(
-    queued: &VecDeque<Command>,
+fn take_newest_download_destinations(
+    queued: &mut VecDeque<Command>,
 ) -> Option<crate::settings::DownloadDestinations> {
-    queued.iter().rev().find_map(|command| match command {
+    let newest = queued.iter().rev().find_map(|command| match command {
         Command::SetDownloadDestinations(destinations) => Some(destinations.clone()),
         _ => None,
-    })
+    });
+    if newest.is_some() {
+        queued.retain(|command| !matches!(command, Command::SetDownloadDestinations(_)));
+    }
+    newest
 }
 
 /// The next command: those queued before the link started come first, in their order.
@@ -1287,7 +1291,7 @@ pub async fn run(
     if let Some(devices) = newest_device_preferences(&early) {
         preferred_devices = devices;
     }
-    if let Some(destinations) = newest_download_destinations(&early) {
+    if let Some(destinations) = take_newest_download_destinations(&mut early) {
         download_destinations = destinations;
     }
     let (wa_sender, wa_events) = mpsc::unbounded_channel();
@@ -20307,27 +20311,38 @@ mod tests {
     }
 
     #[test]
-    fn newest_download_destinations_picks_latest_command() {
+    fn take_newest_download_destinations_drops_older_updates_before_saves() {
         use crate::settings::DownloadDestinations;
         let mut queue = VecDeque::new();
-        assert_eq!(newest_download_destinations(&queue), None);
+        assert_eq!(take_newest_download_destinations(&mut queue), None);
 
-        let first = DownloadDestinations {
+        let old_prompt_off = DownloadDestinations {
             downloads: Some(PathBuf::from("/first")),
-            ask_before_saving: true,
+            ask_before_saving: false,
             ..Default::default()
         };
-        let second = DownloadDestinations {
+        let new_prompt_on = DownloadDestinations {
             downloads: Some(PathBuf::from("/second")),
             media: Some(PathBuf::from("/media")),
             ask_before_saving: true,
             ..Default::default()
         };
-        queue.push_back(Command::SetDownloadDestinations(first));
-        queue.push_back(Command::SetKeepChatsArchived(false));
-        queue.push_back(Command::SetDownloadDestinations(second.clone()));
+        queue.push_back(Command::SetDownloadDestinations(old_prompt_off));
+        queue.push_back(Command::SaveAttachmentAs {
+            source: PathBuf::from("/cache/photo.jpg"),
+            name: "photo.jpg".into(),
+        });
+        queue.push_back(Command::SetDownloadDestinations(new_prompt_on.clone()));
 
-        assert_eq!(newest_download_destinations(&queue), Some(second));
+        assert_eq!(
+            take_newest_download_destinations(&mut queue),
+            Some(new_prompt_on)
+        );
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(
+            queue.front(),
+            Some(Command::SaveAttachmentAs { name, .. }) if name == "photo.jpg"
+        ));
     }
 
     #[tokio::test]

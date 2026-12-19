@@ -1190,6 +1190,15 @@ fn newest_device_preferences(
     })
 }
 
+fn newest_download_destinations(
+    queued: &VecDeque<Command>,
+) -> Option<crate::settings::DownloadDestinations> {
+    queued.iter().rev().find_map(|command| match command {
+        Command::SetDownloadDestinations(destinations) => Some(destinations.clone()),
+        _ => None,
+    })
+}
+
 /// The next command: those queued before the link started come first, in their order.
 async fn next_command(
     early: &mut VecDeque<Command>,
@@ -1217,6 +1226,7 @@ pub async fn run(
     // kept for the worker built once it opens, since the window sends it only at start and on a
     // change.
     let mut preferred_devices = crate::settings::DevicePreferences::default();
+    let mut download_destinations = crate::settings::DownloadDestinations::default();
     let archive = loop {
         let path = dirs.archive_db();
         let opened = tokio::task::spawn_blocking(move || Archive::open(&path)).await;
@@ -1262,6 +1272,9 @@ pub async fn run(
                         // No worker exists yet to keep it.
                         Some(Command::SetLocale(told)) => locale = told,
                         Some(Command::SetPreferredDevices(devices)) => preferred_devices = devices,
+                        Some(Command::SetDownloadDestinations(destinations)) => {
+                            download_destinations = destinations;
+                        }
                         _ => {}
                     }
                 }
@@ -1273,6 +1286,9 @@ pub async fn run(
     let mut early: VecDeque<Command> = std::iter::from_fn(|| inbox.try_recv().ok()).collect();
     if let Some(devices) = newest_device_preferences(&early) {
         preferred_devices = devices;
+    }
+    if let Some(destinations) = newest_download_destinations(&early) {
+        download_destinations = destinations;
     }
     let (wa_sender, wa_events) = mpsc::unbounded_channel();
     let privacy_confirmed = archive
@@ -1400,7 +1416,7 @@ pub async fn run(
         group_info_tries: HashMap::new(),
         group_info_retry: Vec::new(),
         presence_subscribed: HashSet::new(),
-        download_destinations: crate::settings::DownloadDestinations::default(),
+        download_destinations,
         cleaned_download_folders: HashSet::new(),
         keep_chats_archived: true,
         phone_unarchive_chats,
@@ -1481,6 +1497,7 @@ pub async fn run(
     // file never is: a favourite fetched when the process died would
     // otherwise stay there forever, this folder having no other sweep.
     discard_attachment_staging(&worker.dirs.saved_sticker_dir());
+    worker.clean_download_destinations();
     worker.start_bot().await;
     let mut wa_events = wa_events;
     let mut tick = tokio::time::interval(link_watch::CHECK_INTERVAL);
@@ -3879,6 +3896,17 @@ impl Worker {
             log::warn!("the download folder is unavailable; using the cache");
         }
         self.dirs.media_cache_dir()
+    }
+
+    /// Cleans crash-leftover staging files from each configured download root
+    /// at most once per worker lifetime.
+    fn clean_download_destinations(&mut self) {
+        for folder in self.download_destinations.roots() {
+            if self.cleaned_download_folders.insert(folder.to_path_buf()) {
+                discard_attachment_staging(folder);
+                download_folders::discard_staging(folder, &self.dirs.id, self.me_pn.as_deref());
+            }
+        }
     }
 
     fn set_online(&mut self, online: bool) {
@@ -8657,17 +8685,8 @@ impl Worker {
             Command::SetPreferredDevices(devices) => self.preferred_devices = devices,
             Command::SetDownloadDestinations(destinations) => {
                 // Interrupted downloads leave hidden staging files behind.
-                for folder in destinations.roots() {
-                    if self.cleaned_download_folders.insert(folder.to_path_buf()) {
-                        discard_attachment_staging(folder);
-                        download_folders::discard_staging(
-                            folder,
-                            &self.dirs.id,
-                            self.me_pn.as_deref(),
-                        );
-                    }
-                }
                 self.download_destinations = destinations;
+                self.clean_download_destinations();
             }
             Command::SetKeepChatsArchived(keep) => self.keep_chats_archived = keep,
             Command::Resumed => self.resumed(),
@@ -14212,25 +14231,66 @@ fn is_same_file(source: &Path, target: &Path) -> bool {
 /// us. Checking existence before fs::copy could still overwrite a user's file.
 fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
     use std::io::ErrorKind;
-    let name = Path::new(name)
-        .file_name()
+    let name = name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty() && !matches!(*name, "." | ".."))
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Invalid attachment name"))?;
-    let path = Path::new(name);
-    let mut stem = path
-        .file_stem()
-        .unwrap_or(name)
-        .to_string_lossy()
-        .into_owned();
-    cut_to_bytes(&mut stem, MAX_STEM_BYTES);
-    let trimmed = stem.trim_end_matches(['.', ' ']);
-    let stem = if trimmed.is_empty() {
-        "attachment"
-    } else {
-        trimmed
+    let sanitize_name = |value: &str| -> String {
+        value
+            .chars()
+            .map(|c| {
+                if c.is_control()
+                    || crate::safety::disguises(c)
+                    || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect()
     };
-    let extension = path
-        .extension()
-        .map(|value| format!(".{}", value.to_string_lossy()))
+    let (raw_stem, raw_ext) = name
+        .rsplit_once('.')
+        .map_or((name, None), |(s, e)| (s, Some(e)));
+    let mut stem = sanitize_name(raw_stem);
+    cut_to_bytes(&mut stem, MAX_STEM_BYTES);
+    // Trim leading dots/spaces too so completed exports can never match the
+    // hidden `.*.part` staging namespace cleaned up at startup.
+    let trimmed = stem
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', ' ']);
+    let stem = if trimmed.is_empty() {
+        "attachment".to_owned()
+    } else {
+        let device = trimmed
+            .split('.')
+            .next()
+            .unwrap_or(trimmed)
+            .to_ascii_uppercase();
+        let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((device.starts_with("COM") || device.starts_with("LPT"))
+                && device.len() == 4
+                && device[3..].chars().all(|c| c.is_ascii_digit()));
+        if reserved {
+            format!("{trimmed}_")
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let extension = raw_ext
+        .map(sanitize_name)
+        .map(|value| {
+            let trimmed = value
+                .trim_start_matches(['.', ' '])
+                .trim_end_matches(['.', ' ']);
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                format!(".{trimmed}")
+            }
+        })
         .unwrap_or_default();
     let mut input = std::fs::File::open(source)?;
     let mut number = 1usize;
@@ -20218,6 +20278,56 @@ mod tests {
         );
         assert_eq!(std::fs::read(&saved_one).unwrap(), b"first");
         assert_eq!(std::fs::read(&saved_two).unwrap(), b"second");
+    }
+
+    #[test]
+    fn save_attachment_directly_sanitizes_unsafe_and_staging_like_names() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.bin");
+        std::fs::write(&source, b"data").unwrap();
+        let dest = root.path().join("Downloads");
+
+        // Leading dots are stripped so `.notes.part` cannot be removed as a staging file.
+        let staging_like = save_attachment_directly(&source, &dest, ".notes.part").unwrap();
+        assert_eq!(staging_like.file_name().unwrap(), "notes.part");
+        discard_attachment_staging(&dest);
+        assert!(staging_like.exists());
+        assert_eq!(std::fs::read(&staging_like).unwrap(), b"data");
+
+        // Windows-invalid characters are replaced with `_`.
+        let questioned = save_attachment_directly(&source, &dest, "report?.pdf").unwrap();
+        assert_eq!(questioned.file_name().unwrap(), "report_.pdf");
+
+        let mixed = save_attachment_directly(&source, &dest, "a:b<c>d|e*f.txt").unwrap();
+        assert_eq!(mixed.file_name().unwrap(), "a_b_c_d_e_f.txt");
+
+        // Windows reserved device names get a trailing `_`.
+        let reserved = save_attachment_directly(&source, &dest, "CON.pdf").unwrap();
+        assert_eq!(reserved.file_name().unwrap(), "CON_.pdf");
+    }
+
+    #[test]
+    fn newest_download_destinations_picks_latest_command() {
+        use crate::settings::DownloadDestinations;
+        let mut queue = VecDeque::new();
+        assert_eq!(newest_download_destinations(&queue), None);
+
+        let first = DownloadDestinations {
+            downloads: Some(PathBuf::from("/first")),
+            ask_before_saving: true,
+            ..Default::default()
+        };
+        let second = DownloadDestinations {
+            downloads: Some(PathBuf::from("/second")),
+            media: Some(PathBuf::from("/media")),
+            ask_before_saving: true,
+            ..Default::default()
+        };
+        queue.push_back(Command::SetDownloadDestinations(first));
+        queue.push_back(Command::SetKeepChatsArchived(false));
+        queue.push_back(Command::SetDownloadDestinations(second.clone()));
+
+        assert_eq!(newest_download_destinations(&queue), Some(second));
     }
 
     #[tokio::test]

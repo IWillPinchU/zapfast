@@ -3231,6 +3231,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 call_sample(app, false, true);
                 app.call_surface_hidden = true;
             }
+            "call-add-people" => {
+                call_sample(app, false, false);
+                app.call_add_people_open = true;
+            }
             "call-entries" => {
                 // Calls among the open chat's messages, as WhatsApp files them.
                 let open = app.open_chat.clone().unwrap_or_default();
@@ -10886,6 +10890,7 @@ mod tests {
             "call-strip",
             "call-floating",
             "call-floating-video",
+            "call-add-people",
             "call-group",
             "call-group-active",
             "call-group-video",
@@ -29544,6 +29549,52 @@ mod call_surface_tests {
         assert!(
             app.call_local_texture.is_some(),
             "local preview texture should be uploaded"
+        );
+    }
+
+    #[test]
+    fn call_add_people_sample_renders_and_escape_closes_picker_first() {
+        let mut app = app();
+        apply_flags(&mut app, Some("call-add-people"));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        assert!(app.call_add_people_open);
+        assert!(!app.call_surface_hidden);
+
+        let shown = labels(&mut app, &ctx);
+        assert!(
+            shown.contains(&"Add people".to_owned()),
+            "missing Add people control/heading in {shown:?}"
+        );
+        assert!(
+            shown.contains(&"Hang up".to_owned()),
+            "missing Hang up control in {shown:?}"
+        );
+
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 780.0),
+                )),
+                events: vec![key(egui::Key::Escape)],
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx().clone();
+                app.background_frame(&ctx);
+                app.frame_ui(ui);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            !app.call_add_people_open,
+            "Escape should close the Add people panel"
+        );
+        assert!(
+            !app.call_surface_hidden,
+            "Escape should leave the call surface open after closing the picker"
         );
     }
 

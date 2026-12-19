@@ -632,7 +632,9 @@ impl Worker {
             for (jid, state, name) in targets {
                 let result = match state {
                     calls::InviteTarget::AlreadyConnected => continue,
-                    calls::InviteTarget::RingExisting => handle.ring_participant(&jid).await,
+                    calls::InviteTarget::RingExisting(roster_jid) => {
+                        handle.ring_participant(&roster_jid).await
+                    }
                     calls::InviteTarget::InviteNew => handle.invite_participant(&jid).await,
                 };
                 match result {

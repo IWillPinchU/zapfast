@@ -222,7 +222,7 @@ impl App {
                     .iter()
                     .filter_map(|(id, (_, ts))| ts.map(|timestamp| (id.clone(), timestamp)))
                     .collect();
-                recent.sort_by_key(|a| std::cmp::Reverse(a.1));
+                recent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 recent.truncate(5);
                 let frequent_ids: std::collections::HashSet<String> =
                     recent.iter().map(|(id, _)| id.clone()).collect();
@@ -235,12 +235,12 @@ impl App {
                     .filter(|(c, _)| !frequent_ids.contains(c.id.as_str()))
                     .map(|(c, _)| c)
                     .collect();
-                all.sort_by_key(|c| crate::util::search_key(&c.name));
+                all.sort_by_key(|c| (crate::util::search_key(&c.name), c.id.clone()));
                 (frequent, all)
             } else {
                 let mut all: Vec<CallInviteCandidate> =
                     candidates.into_values().map(|(c, _)| c).collect();
-                all.sort_by_key(|c| crate::util::search_key(&c.name));
+                all.sort_by_key(|c| (crate::util::search_key(&c.name), c.id.clone()));
                 (Vec::new(), all)
             };
             for candidate in frequent.iter_mut().chain(all.iter_mut()) {
@@ -1093,6 +1093,9 @@ impl App {
                         .as_ref()
                         .is_some_and(|call| call.phase.is_connected());
                 if allowed {
+                    self.with_call_account(|app| {
+                        chats.retain(|id| !app.chat(id).is_some_and(|chat| chat.locked));
+                    });
                     let limit = self.call_invite_limit();
                     chats.truncate(limit);
                     if !chats.is_empty() {
@@ -2631,6 +2634,110 @@ mod tests {
         assert!(sent(&mut commands).iter().any(|cmd| matches!(
             cmd,
             Command::InviteToCall { chats } if chats.len() == 2
+        )));
+    }
+
+    #[test]
+    fn add_people_sorts_ties_deterministically_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _commands) = app(dir.path());
+        app.accounts[0].chats.clear();
+        for (id, name, ts) in [
+            ("15550000012@s.whatsapp.net", "Sam", 500),
+            ("15550000010@s.whatsapp.net", "Sam", 500),
+            ("15550000011@s.whatsapp.net", "Sam", 500),
+            ("15550000022@s.whatsapp.net", "Alex", 100),
+            ("15550000020@s.whatsapp.net", "Alex", 100),
+            ("15550000021@s.whatsapp.net", "Alex", 100),
+            ("15550000032@s.whatsapp.net", "Jordan", 50),
+            ("15550000030@s.whatsapp.net", "Jordan", 50),
+        ] {
+            let mut chat = Chat::new(id.into(), name.into());
+            chat.last_activity = ts;
+            app.accounts[0].chats.push(chat);
+        }
+        let mut active = CallUpdate::placing(12, "15550000001@s.whatsapp.net".into(), false);
+        active.phase = CallPhase::Active;
+        app.handle_call_update(active);
+
+        let (frequent, all) = app.call_invite_candidates("");
+        let frequent_ids: Vec<&str> = frequent.iter().map(|c| c.id.as_str()).collect();
+        let all_ids: Vec<&str> = all.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            frequent_ids,
+            vec![
+                "15550000010@s.whatsapp.net",
+                "15550000011@s.whatsapp.net",
+                "15550000012@s.whatsapp.net",
+                "15550000020@s.whatsapp.net",
+                "15550000021@s.whatsapp.net",
+            ]
+        );
+        assert_eq!(
+            all_ids,
+            vec![
+                "15550000022@s.whatsapp.net",
+                "15550000030@s.whatsapp.net",
+                "15550000032@s.whatsapp.net",
+            ]
+        );
+
+        let (search_freq, search_all) = app.call_invite_candidates("sam");
+        assert!(search_freq.is_empty());
+        let search_ids: Vec<&str> = search_all.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            search_ids,
+            vec![
+                "15550000010@s.whatsapp.net",
+                "15550000011@s.whatsapp.net",
+                "15550000012@s.whatsapp.net",
+            ]
+        );
+    }
+
+    #[test]
+    fn add_people_filters_chats_locked_after_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(dir.path());
+        let ctx = egui::Context::default();
+        app.accounts[0].chats.clear();
+        for (id, name) in [
+            ("15550000002@s.whatsapp.net", "Alice"),
+            ("15550000003@s.whatsapp.net", "Bob"),
+        ] {
+            app.accounts[0]
+                .chats
+                .push(Chat::new(id.into(), name.into()));
+        }
+        let mut active = CallUpdate::placing(13, "15550000001@s.whatsapp.net".into(), false);
+        active.phase = CallPhase::Active;
+        app.handle_call_update(active);
+
+        app.apply(Action::ToggleCallAddPeople, &ctx);
+        app.apply(
+            Action::ToggleCallInviteCandidate("15550000002@s.whatsapp.net".into()),
+            &ctx,
+        );
+        app.apply(
+            Action::ToggleCallInviteCandidate("15550000003@s.whatsapp.net".into()),
+            &ctx,
+        );
+        // Lock Alice after selection, before submitting.
+        app.accounts[0]
+            .chats
+            .iter_mut()
+            .find(|c| c.id == "15550000002@s.whatsapp.net")
+            .unwrap()
+            .locked = true;
+
+        app.apply(
+            Action::InviteToCall(app.call_add_people_selected.clone()),
+            &ctx,
+        );
+        assert!(sent(&mut commands).iter().any(|cmd| matches!(
+            cmd,
+            Command::InviteToCall { chats }
+                if chats == &vec!["15550000003@s.whatsapp.net".to_owned()]
         )));
     }
 }

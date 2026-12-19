@@ -1635,12 +1635,13 @@ impl std::error::Error for Cancelled {}
 pub const MAX_CALL_PARTICIPANTS: usize = 32;
 
 /// How inviting a target JID should interact with the call's current roster.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InviteTarget {
     /// Already connected on the call.
     AlreadyConnected,
-    /// Present in the authoritative group roster, but disconnected: re-ring them.
-    RingExisting,
+    /// Present in the authoritative group roster, but disconnected: re-ring them
+    /// using the exact JID stored in the roster entry.
+    RingExisting(Jid),
     /// Not yet on the roster (or still a 1:1 call): invite them.
     InviteNew,
 }
@@ -1779,6 +1780,10 @@ pub struct Call {
     /// When the call was made here, on the monotonic clock: how long a ring has lasted is measured
     /// from it, so a change to the computer's clock never ends or prolongs one.
     rang: std::time::Instant,
+    /// Our own identities (privacy id and phone number) on an outgoing call, kept
+    /// here so a 1:1 call promoted to a group call initializes `GroupRoster::own`
+    /// and never counts our own connected entry as someone answering.
+    own: Vec<Jid>,
     /// The roster of a group call; `None` for a one-to-one call.
     group: Option<GroupRoster>,
     /// The task joining a call link, until it has joined: hanging up stops it.
@@ -2054,6 +2059,11 @@ impl Call {
             pipe.is_some()
         );
 
+        let own: Vec<Jid> = [client.lid(), client.pn()]
+            .into_iter()
+            .flatten()
+            .map(|jid| jid.to_non_ad())
+            .collect();
         let (video_pipe, frames) = match pipe {
             Some((pipeline, frames)) => (Some(pipeline), Some(frames)),
             None => (None, None),
@@ -2086,6 +2096,7 @@ impl Call {
                 speaker_device: speaker,
                 camera,
                 lost_devices: Vec::new(),
+                own,
                 group: None,
                 join_task: None,
             },
@@ -2129,6 +2140,7 @@ impl Call {
             peer_video_request: None,
             began: crate::util::now(),
             rang: std::time::Instant::now(),
+            own: Vec::new(),
             group,
             join_task: None,
         }
@@ -2226,6 +2238,7 @@ impl Call {
                 speaker_device: speaker,
                 camera,
                 lost_devices,
+                own: Vec::new(),
                 group: Some(GroupRoster {
                     link: true,
                     ..GroupRoster::default()
@@ -2283,7 +2296,7 @@ impl Call {
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
-        let own = [client.lid(), client.pn()]
+        let own: Vec<Jid> = [client.lid(), client.pn()]
             .into_iter()
             .flatten()
             .map(|jid| jid.to_non_ad())
@@ -2348,6 +2361,7 @@ impl Call {
                 speaker_device: speaker,
                 camera,
                 lost_devices,
+                own: own.clone(),
                 group: Some(GroupRoster {
                     own,
                     ..GroupRoster::default()
@@ -2468,6 +2482,7 @@ impl Call {
             peer_video_request: None,
             began: crate::util::now(),
             rang: std::time::Instant::now(),
+            own: Vec::new(),
             group: None,
             join_task: None,
         }
@@ -2555,7 +2570,7 @@ impl Call {
         canonicalize: impl Fn(&str) -> String,
     ) -> InviteTarget {
         if let Some(roster) = self.group.as_ref() {
-            let mut matched = false;
+            let mut ring_jid = None;
             for person in &roster.participants {
                 let by_id = canonicalize(&participant_id(person)) == canonical_target;
                 let by_jid = canonicalize(&person.jid.to_non_ad_string()) == canonical_target;
@@ -2563,13 +2578,12 @@ impl Call {
                     if person.is_connected() {
                         return InviteTarget::AlreadyConnected;
                     }
-                    matched = true;
+                    ring_jid.get_or_insert_with(|| person.jid.to_non_ad());
                 }
             }
-            return if matched {
-                InviteTarget::RingExisting
-            } else {
-                InviteTarget::InviteNew
+            return match ring_jid {
+                Some(jid) => InviteTarget::RingExisting(jid),
+                None => InviteTarget::InviteNew,
             };
         }
         if canonicalize(&self.chat) == canonical_target {
@@ -2926,7 +2940,10 @@ impl Call {
             let promoted = self.group.is_none();
             let changed = self
                 .group
-                .get_or_insert_with(GroupRoster::default)
+                .get_or_insert_with(|| GroupRoster {
+                    own: self.own.clone(),
+                    ..GroupRoster::default()
+                })
                 .apply(update);
             if !changed && !promoted {
                 return None;
@@ -3006,7 +3023,10 @@ impl Call {
                 let promoted = self.group.is_none();
                 let changed = self
                     .group
-                    .get_or_insert_with(GroupRoster::default)
+                    .get_or_insert_with(|| GroupRoster {
+                        own: self.own.clone(),
+                        ..GroupRoster::default()
+                    })
                     .apply(update);
                 if changed {
                     log::info!(
@@ -5057,6 +5077,7 @@ mod tests {
             peer_video_request: None,
             began: crate::util::now(),
             rang: std::time::Instant::now(),
+            own: Vec::new(),
             group: None,
             join_task: None,
         }
@@ -5543,7 +5564,7 @@ mod tests {
         );
         assert_eq!(
             call.invite_target_state(&second),
-            InviteTarget::RingExisting
+            InviteTarget::RingExisting(second)
         );
         assert_eq!(call.invite_target_state(&third), InviteTarget::InviteNew);
     }
@@ -5569,11 +5590,42 @@ mod tests {
     }
 
     #[test]
+    fn promoted_outgoing_call_ignores_own_roster_entry_until_other_joins() {
+        let own_lid: Jid = "200000000000099@lid".parse().unwrap();
+        let mut signaling_call = dialing();
+        signaling_call.own = vec![own_lid.clone()];
+        signaling_call.signaling(&CallAction::GroupUpdate {
+            update: Box::new(roster(1, vec![member("200000000000099", true)])),
+        });
+        assert_eq!(signaling_call.phase(), CallPhase::Dialing);
+
+        let mut media_call = dialing();
+        media_call.own = vec![own_lid];
+        media_call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            1,
+            vec![member("200000000000099", true)],
+        ))));
+        assert_eq!(media_call.phase(), CallPhase::Dialing);
+
+        media_call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            2,
+            vec![
+                member("200000000000099", true),
+                member("200000000000001", true),
+            ],
+        ))));
+        assert_eq!(media_call.phase(), CallPhase::Connecting);
+    }
+
+    #[test]
     fn invite_target_state_canonical_matches_lid_only_roster_entries() {
         let mut call = Call::test_answered(PEER);
         call.media(&CallEvent::GroupUpdated(Box::new(roster(
             1,
-            vec![member("200000000000001", true)],
+            vec![
+                member("200000000000001", true),
+                member("200000000000002", false),
+            ],
         ))));
         let state = call.invite_target_state_canonical("15550002222@s.whatsapp.net", |id| {
             if id == "200000000000001@lid" {
@@ -5583,6 +5635,16 @@ mod tests {
             }
         });
         assert_eq!(state, InviteTarget::AlreadyConnected);
+
+        let lid_jid: Jid = "200000000000002@lid".parse().unwrap();
+        let ring_state = call.invite_target_state_canonical("15550003333@s.whatsapp.net", |id| {
+            if id == "200000000000002@lid" {
+                "15550003333@s.whatsapp.net".to_owned()
+            } else {
+                id.to_owned()
+            }
+        });
+        assert_eq!(ring_state, InviteTarget::RingExisting(lid_jid));
     }
 
     #[test]

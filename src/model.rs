@@ -3258,6 +3258,8 @@ pub enum Action {
     /// takes it, and says so when neither works.
     OpenLog(PathBuf),
     OpenFolder(PathBuf),
+    /// Creates a folder if needed and opens it in the desktop file manager.
+    OpenOrCreateFolder(PathBuf),
     ShowFileInFolder {
         chat: ChatId,
         message: String,

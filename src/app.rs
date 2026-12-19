@@ -9051,16 +9051,14 @@ impl App {
                 });
             }
             Action::OpenFolder(path) => {
-                if path.is_dir() {
-                    if let Err(error) = open::that_detached(&path) {
-                        self.toast_error(format!("Could not open the folder: {error}"));
-                    }
-                } else {
-                    self.toast_error(crate::i18n::gettext(
-                        self.locale,
-                        "The folder is unavailable",
-                    ));
-                }
+                self.backend.send(Command::OpenFolder {
+                    path,
+                    create: false,
+                });
+            }
+            Action::OpenOrCreateFolder(path) => {
+                self.backend
+                    .send(Command::OpenFolder { path, create: true });
             }
             Action::OpenUrl(url) => {
                 if let Some((token, video)) = crate::safety::call_link(&url) {

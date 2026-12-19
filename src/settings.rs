@@ -1870,10 +1870,22 @@ mod download_destination_tests {
             stickers: None,
             ask_before_saving: false,
         };
-        assert_eq!(dest.root_for(DownloadKind::Downloads), Some(downloads.as_path()));
-        assert_eq!(dest.root_for(DownloadKind::Media), Some(downloads.as_path()));
-        assert_eq!(dest.root_for(DownloadKind::Documents), Some(documents.as_path()));
-        assert_eq!(dest.root_for(DownloadKind::Stickers), Some(downloads.as_path()));
+        assert_eq!(
+            dest.root_for(DownloadKind::Downloads),
+            Some(downloads.as_path())
+        );
+        assert_eq!(
+            dest.root_for(DownloadKind::Media),
+            Some(downloads.as_path())
+        );
+        assert_eq!(
+            dest.root_for(DownloadKind::Documents),
+            Some(documents.as_path())
+        );
+        assert_eq!(
+            dest.root_for(DownloadKind::Stickers),
+            Some(downloads.as_path())
+        );
 
         let overrides = DownloadDestinations {
             downloads: Some(downloads.clone()),
@@ -1882,10 +1894,22 @@ mod download_destination_tests {
             stickers: Some(stickers.clone()),
             ask_before_saving: true,
         };
-        assert_eq!(overrides.root_for(DownloadKind::Downloads), Some(downloads.as_path()));
-        assert_eq!(overrides.root_for(DownloadKind::Media), Some(media.as_path()));
-        assert_eq!(overrides.root_for(DownloadKind::Documents), Some(documents.as_path()));
-        assert_eq!(overrides.root_for(DownloadKind::Stickers), Some(stickers.as_path()));
+        assert_eq!(
+            overrides.root_for(DownloadKind::Downloads),
+            Some(downloads.as_path())
+        );
+        assert_eq!(
+            overrides.root_for(DownloadKind::Media),
+            Some(media.as_path())
+        );
+        assert_eq!(
+            overrides.root_for(DownloadKind::Documents),
+            Some(documents.as_path())
+        );
+        assert_eq!(
+            overrides.root_for(DownloadKind::Stickers),
+            Some(stickers.as_path())
+        );
         assert_eq!(overrides.roots().count(), 4);
     }
 
@@ -1918,7 +1942,9 @@ mod download_destination_tests {
         settings.set_download_folder_for(DownloadKind::Media, None);
         assert_eq!(settings.download_folder_for(DownloadKind::Media), None);
         assert_eq!(
-            settings.download_destinations().root_for(DownloadKind::Media),
+            settings
+                .download_destinations()
+                .root_for(DownloadKind::Media),
             Some(Path::new("/dl"))
         );
     }

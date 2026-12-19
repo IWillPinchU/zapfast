@@ -544,8 +544,11 @@ chat keeps its person’s name. The header replies, reacts, forwards, saves or
 downloads, and shows the message in the chat. A click on the
 empty space around the picture, at any zoom, or Escape, closes the viewer. It also closes
 when its chat is removed, becomes locked outside the unlocked folder, or when
-you close the locked folder. **Save as…** in a downloaded attachment's
-right-click menu keeps a copy wherever you choose. **Show in folder** opens
+you close the locked folder. **Save** in a downloaded attachment's
+right-click menu (or the viewer) saves a copy directly into your Downloads
+folder without asking; when **Ask where to save each file before downloading**
+is turned on in **Settings > Files**, it reads **Save as…** and asks where to
+keep the copy. **Show in folder** opens
 the attachment's folder and selects the file when the file manager supports it.
 
 A motion photo has a play button in its corner. Click it to download the short

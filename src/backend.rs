@@ -861,6 +861,12 @@ pub enum Command {
     /// Opens the log, or shows it in its folder, off the interface thread;
     /// only a failure reports back.
     OpenLog(PathBuf),
+    /// Opens a folder in the desktop file manager off the interface thread,
+    /// optionally creating it first.
+    OpenFolder {
+        path: PathBuf,
+        create: bool,
+    },
     /// Shows a downloaded attachment in its folder off the interface thread.
     ShowFileInFolder {
         chat: ChatId,

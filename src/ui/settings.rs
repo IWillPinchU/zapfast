@@ -883,32 +883,35 @@ fn sections(app: &App) -> Vec<Section> {
     );
     let custom_downloads = app.settings.download_folder.clone();
     let downloads_default = app.account().dirs.media_cache_dir();
+    let direct_save_default = app
+        .settings
+        .download_destinations()
+        .direct_save_dir()
+        .unwrap_or_else(|| downloads_default.clone());
     let open_folder_label = open_folder.clone();
     let download_row = |files: &mut Section,
                         kind: crate::settings::DownloadKind,
-                        title: &'static str,
+                        title: Text,
                         fallback: &std::path::Path,
                         custom: Option<std::path::PathBuf>| {
         let shown = custom.clone().unwrap_or_else(|| fallback.to_path_buf());
-        let description = if custom.is_none()
-            && !matches!(kind, crate::settings::DownloadKind::Downloads)
-        {
-            if custom_downloads.is_some() {
-                crate::i18n::gettext(locale, "Same as Downloads: {path}")
-                    .replace("{path}", &shown.display().to_string())
+        let description =
+            if custom.is_none() && !matches!(kind, crate::settings::DownloadKind::Downloads) {
+                if custom_downloads.is_some() {
+                    crate::i18n::gettext(locale, "Same as Downloads: {path}")
+                        .replace("{path}", &shown.display().to_string())
+                } else {
+                    shown.display().to_string()
+                }
             } else {
                 shown.display().to_string()
-            }
-        } else {
-            shown.display().to_string()
-        };
+            };
         let open_folder = open_folder_label.clone();
-        files.row(translated(locale, title), description, move |ui, app| {
+        files.row(title, description, move |ui, app| {
             if theme::soft_button(ui, &palette, Some(Icon::ExternalLink), &open_folder, false)
                 .clicked()
             {
-                let _ = std::fs::create_dir_all(&shown);
-                app.actions.push(Action::OpenFolder(shown.clone()));
+                app.actions.push(Action::OpenOrCreateFolder(shown.clone()));
             }
             if theme::soft_button(
                 ui,
@@ -931,15 +934,16 @@ fn sections(app: &App) -> Vec<Section> {
                 )
                 .clicked()
             {
-                app.actions.push(Action::SetDownloadFolder { kind, folder: None });
+                app.actions
+                    .push(Action::SetDownloadFolder { kind, folder: None });
             }
         });
     };
     download_row(
         &mut files,
         crate::settings::DownloadKind::Downloads,
-        "Downloads",
-        &downloads_default,
+        translated(locale, "Downloads"),
+        &direct_save_default,
         custom_downloads.clone(),
     );
     files.row(
@@ -952,10 +956,8 @@ fn sections(app: &App) -> Vec<Section> {
             let mut ask = app.settings.ask_before_saving;
             let response = widgets::switch(ui, &mut ask);
             theme::reveal_focus(&response);
-            let label = crate::i18n::gettext(
-                app.locale,
-                "Ask where to save each file before downloading",
-            );
+            let label =
+                crate::i18n::gettext(app.locale, "Ask where to save each file before downloading");
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::Role::CheckBox,
@@ -975,21 +977,21 @@ fn sections(app: &App) -> Vec<Section> {
     download_row(
         &mut files,
         crate::settings::DownloadKind::Media,
-        "Media folder",
+        translated(locale, "Media folder"),
         &category_default,
         app.settings.media_download_folder.clone(),
     );
     download_row(
         &mut files,
         crate::settings::DownloadKind::Documents,
-        "Documents folder",
+        translated(locale, "Documents folder"),
         &category_default,
         app.settings.document_download_folder.clone(),
     );
     download_row(
         &mut files,
         crate::settings::DownloadKind::Stickers,
-        "Stickers folder",
+        translated(locale, "Stickers folder"),
         &category_default,
         app.settings.sticker_download_folder.clone(),
     );

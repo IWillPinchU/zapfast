@@ -42,8 +42,15 @@ has in its media cache, split into images, videos and GIFs, stickers, and other
 files. **Clear…** there deletes that account's cached attachments after asking:
 its messages, its other caches, and the other accounts' files stay, and so do
 files in a download folder you chose.
-**Settings > Files > Change…** sends new downloads to another folder, leaving
-earlier ones in place. New downloads use one fixed layout inside that folder:
+**Settings > Files** lets you set a general **Downloads** folder as well as
+optional separate **Media**, **Documents**, and **Stickers** folders
+(**Change…**), leaving earlier files in place. Each category folder falls back
+to **Downloads**, and when no custom Downloads folder is set, direct **Save**
+actions write to the operating system's Downloads folder while cached media
+stays in the account's normal cache. Toggle **Ask where to save each file
+before downloading** (off by default) to prompt for a destination on **Save
+as…** instead of saving straight into Downloads. New downloads use one fixed
+layout inside the chosen folder:
 `<account>/<chat name>/file`, where the account folder is the account's phone
 number, such as `+15550001111` (`Account 1` until the number is known). Chat
 names stay readable, with filesystem-unsafe characters replaced and long names
@@ -288,8 +295,10 @@ Settings opens.
   `FASTSAPP_GIPHY_KEY` remains a fallback for existing builds.
 
 **Account** edits your WhatsApp name, About, and picture, and unlinks this
-computer. **Files** shows the archive, the downloads folder (which you can
-change; earlier downloads stay where they are), and this run's log.
+computer. **Files** shows the archive, the **Downloads** folder (which you
+can change; earlier downloads stay where they are), **Ask where to save each
+file before downloading**, optional separate **Media folder**, **Documents
+folder**, and **Stickers folder** overrides, and this run's log.
 
 Some choices are made where they are used and remembered in `settings.json`:
 the shortcut hints bar under the composer (its × hides it, and **Show shortcut

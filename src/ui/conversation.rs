@@ -7858,6 +7858,7 @@ fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
         gettext(locale, "Open in system player"),
         gettext(locale, "Open file"),
         gettext(locale, "Copy image"),
+        gettext(locale, "Save"),
         gettext(locale, "Save as…"),
         gettext(locale, "Show in folder"),
         gettext(locale, "Downloading…"),
@@ -15304,13 +15305,18 @@ mod reaction_tests {
 
     /// The accessible labels of the message menu for `row`, drawn in
     /// `locale` the way a right-click draws it.
-    fn drawn_menu_labels(locale: crate::i18n::Locale, row: &MenuRow) -> Vec<String> {
+    fn drawn_menu_labels_with(
+        locale: crate::i18n::Locale,
+        row: &MenuRow,
+        ask_before_saving: bool,
+    ) -> Vec<String> {
         let message = &row.message;
         let directory = tempfile::tempdir().unwrap();
-        let (mut app, _) = App::headless(
-            crate::paths::AppDirs::under(directory.path()),
-            crate::settings::Settings::default(),
-        );
+        let settings = crate::settings::Settings {
+            ask_before_saving,
+            ..Default::default()
+        };
+        let (mut app, _) = App::headless(crate::paths::AppDirs::under(directory.path()), settings);
         app.locale = locale;
         if row.pinned {
             app.pins
@@ -15337,7 +15343,15 @@ mod reaction_tests {
 
     /// The labels of the message menu made of words: quick reactions are emoji.
     fn drawn_menu_words(locale: crate::i18n::Locale, row: &MenuRow) -> Vec<String> {
-        drawn_menu_labels(locale, row)
+        drawn_menu_words_with(locale, row, false)
+    }
+
+    fn drawn_menu_words_with(
+        locale: crate::i18n::Locale,
+        row: &MenuRow,
+        ask_before_saving: bool,
+    ) -> Vec<String> {
+        drawn_menu_labels_with(locale, row, ask_before_saving)
             .into_iter()
             .filter(|label| label.chars().any(|c| c.is_alphabetic()))
             .collect()
@@ -15442,9 +15456,18 @@ mod reaction_tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("photo.jpg");
         std::fs::write(&file, b"jpeg").unwrap();
-        let mut labels: Vec<String> = menu_fixtures(&file)
+        let fixtures = menu_fixtures(&file);
+        let mut labels: Vec<String> = fixtures
             .iter()
-            .flat_map(|row| drawn_menu_words(crate::i18n::Locale::English, row))
+            .flat_map(|row| {
+                drawn_menu_words_with(crate::i18n::Locale::English, row, false)
+                    .into_iter()
+                    .chain(drawn_menu_words_with(
+                        crate::i18n::Locale::English,
+                        row,
+                        true,
+                    ))
+            })
             .collect();
         // The menu is as wide as the longest label it measures. The
         // reactions row above its items is named for screen readers, but

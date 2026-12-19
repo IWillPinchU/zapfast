@@ -8705,17 +8705,22 @@ impl Worker {
                 let waker = self.waker.clone();
                 let locale = self.locale;
                 let title = match kind {
-                    crate::settings::DownloadKind::Downloads => "Choose a folder for downloads",
-                    crate::settings::DownloadKind::Media => "Choose a folder for media",
-                    crate::settings::DownloadKind::Documents => "Choose a folder for documents",
-                    crate::settings::DownloadKind::Stickers => "Choose a folder for stickers",
+                    crate::settings::DownloadKind::Downloads => {
+                        crate::i18n::gettext(locale, "Choose a folder for downloads")
+                    }
+                    crate::settings::DownloadKind::Media => {
+                        crate::i18n::gettext(locale, "Choose a folder for media")
+                    }
+                    crate::settings::DownloadKind::Documents => {
+                        crate::i18n::gettext(locale, "Choose a folder for documents")
+                    }
+                    crate::settings::DownloadKind::Stickers => {
+                        crate::i18n::gettext(locale, "Choose a folder for stickers")
+                    }
                 };
 
                 tokio::task::spawn_blocking(move || {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title(crate::i18n::gettext(locale, title))
-                        .pick_folder()
-                    {
+                    if let Some(path) = rfd::FileDialog::new().set_title(title).pick_folder() {
                         let _ = events.send(Event::DownloadFolderPicked { kind, path });
                         waker.wake();
                     }
@@ -8950,9 +8955,7 @@ impl Worker {
                 let default_dir = self.download_destinations.direct_save_dir();
 
                 tokio::task::spawn_blocking(move || {
-                    let event = if !ask_before_saving
-                        && let Some(folder) = default_dir.as_deref()
-                    {
+                    let event = if !ask_before_saving && let Some(folder) = default_dir.as_deref() {
                         match save_attachment_directly(&source, folder, &name) {
                             Ok(target) => Event::Info(
                                 crate::i18n::gettext(locale, "Saved {}").replacen(
@@ -9063,6 +9066,35 @@ impl Worker {
                     }
                 });
             }
+            Command::OpenFolder { path, create } => {
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                let locale = self.locale;
+                tokio::task::spawn_blocking(move || {
+                    if create && let Err(error) = std::fs::create_dir_all(&path) {
+                        let _ = events.send(Event::Error(
+                            crate::i18n::gettext(locale, "Could not open the folder: {error}")
+                                .replace("{error}", &error.to_string()),
+                        ));
+                        waker.wake();
+                        return;
+                    }
+                    if !path.is_dir() {
+                        let _ = events.send(Event::Error(
+                            crate::i18n::gettext(locale, "The folder is unavailable").into_owned(),
+                        ));
+                        waker.wake();
+                        return;
+                    }
+                    if let Err(error) = open::that_detached(&path) {
+                        let _ = events.send(Event::Error(
+                            crate::i18n::gettext(locale, "Could not open the folder: {error}")
+                                .replace("{error}", &error.to_string()),
+                        ));
+                        waker.wake();
+                    }
+                });
+            }
             Command::SaveAttachments { files } => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -9071,9 +9103,7 @@ impl Worker {
                 let default_dir = self.download_destinations.direct_save_dir();
 
                 tokio::task::spawn_blocking(move || {
-                    let folder = if !ask_before_saving
-                        && let Some(folder) = default_dir
-                    {
+                    let folder = if !ask_before_saving && let Some(folder) = default_dir {
                         if let Err(error) = std::fs::create_dir_all(&folder) {
                             let _ = events.send(Event::Error(
                                 crate::i18n::gettext(
@@ -11677,17 +11707,17 @@ impl Worker {
                 crate::settings::DownloadKind::Stickers,
             )
         } else {
-                self.downloaded(
-                    chat,
-                    id,
-                    card,
-                    Err(
-                        crate::i18n::gettext(self.locale, "This message has no downloadable file")
-                            .into_owned(),
-                    ),
-                );
-                return;
-            };
+            self.downloaded(
+                chat,
+                id,
+                card,
+                Err(
+                    crate::i18n::gettext(self.locale, "This message has no downloadable file")
+                        .into_owned(),
+                ),
+            );
+            return;
+        };
         if !manual && attachment_is_too_large(downloadable.file_length()) {
             self.downloaded(chat, id, card, Err(ATTACHMENT_LIMIT_ERROR.to_owned()));
             return;
@@ -14186,7 +14216,18 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
         .file_name()
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Invalid attachment name"))?;
     let path = Path::new(name);
-    let stem = path.file_stem().unwrap_or(name).to_string_lossy();
+    let mut stem = path
+        .file_stem()
+        .unwrap_or(name)
+        .to_string_lossy()
+        .into_owned();
+    cut_to_bytes(&mut stem, MAX_STEM_BYTES);
+    let trimmed = stem.trim_end_matches(['.', ' ']);
+    let stem = if trimmed.is_empty() {
+        "attachment"
+    } else {
+        trimmed
+    };
     let extension = path
         .extension()
         .map(|value| format!(".{}", value.to_string_lossy()))
@@ -14195,7 +14236,7 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
     let mut number = 1usize;
     loop {
         let target = if number == 1 {
-            folder.join(name)
+            folder.join(format!("{stem}{extension}"))
         } else {
             folder.join(format!("{stem} ({number}){extension}"))
         };
@@ -20104,7 +20145,10 @@ mod tests {
             download_folders::account_folder(base, &worker.dirs.id, worker.me_pn.as_deref())
                 .join("Alice")
         };
-        assert_eq!(worker.download_dir(chat, DownloadKind::Media), expected(&media));
+        assert_eq!(
+            worker.download_dir(chat, DownloadKind::Media),
+            expected(&media)
+        );
         assert_eq!(
             worker.download_dir(chat, DownloadKind::Documents),
             expected(&downloads)
@@ -20133,6 +20177,45 @@ mod tests {
         std::fs::write(&source, b"second").unwrap();
         let saved_two = save_attachment_directly(&source, &dest, "report.pdf").unwrap();
         assert_eq!(saved_two, dest.join("report (2).pdf"));
+        assert_eq!(std::fs::read(&saved_one).unwrap(), b"first");
+        assert_eq!(std::fs::read(&saved_two).unwrap(), b"second");
+    }
+
+    #[test]
+    fn save_attachment_directly_truncates_overlong_document_names() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.pdf");
+        std::fs::write(&source, b"first").unwrap();
+        let dest = root.path().join("Downloads");
+        let long_name = format!("{}.pdf", "é".repeat(150));
+
+        let saved_one = save_attachment_directly(&source, &dest, &long_name).unwrap();
+        assert_eq!(
+            saved_one.extension().and_then(|ext| ext.to_str()),
+            Some("pdf")
+        );
+        let stem_one = saved_one.file_stem().unwrap().to_string_lossy();
+        assert!(
+            stem_one.len() <= MAX_STEM_BYTES,
+            "stem was {} bytes",
+            stem_one.len()
+        );
+        assert_eq!(std::fs::read(&saved_one).unwrap(), b"first");
+
+        std::fs::write(&source, b"second").unwrap();
+        let saved_two = save_attachment_directly(&source, &dest, &long_name).unwrap();
+        assert_eq!(
+            saved_two.extension().and_then(|ext| ext.to_str()),
+            Some("pdf")
+        );
+        assert_ne!(saved_one, saved_two);
+        assert!(
+            saved_two
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(" (2)")
+        );
         assert_eq!(std::fs::read(&saved_one).unwrap(), b"first");
         assert_eq!(std::fs::read(&saved_two).unwrap(), b"second");
     }

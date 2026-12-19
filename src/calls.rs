@@ -2546,13 +2546,44 @@ impl Call {
     }
 
     /// Whether `target` should be invited as new, re-rung, or skipped because
-    /// they are already connected in this call.
-    pub fn invite_target_state(&self, target: &Jid) -> InviteTarget {
-        match self.group.as_ref().and_then(|roster| roster.member(target)) {
-            Some(person) if person.is_connected() => InviteTarget::AlreadyConnected,
-            Some(_) => InviteTarget::RingExisting,
-            None => InviteTarget::InviteNew,
+    /// they are already connected in this call. Matches roster entries by both
+    /// `participant_id` and raw privacy JID using `canonicalize`, so a
+    /// connected participant stored only under `@lid` is never invited twice.
+    pub fn invite_target_state_canonical(
+        &self,
+        canonical_target: &str,
+        canonicalize: impl Fn(&str) -> String,
+    ) -> InviteTarget {
+        if let Some(roster) = self.group.as_ref() {
+            let mut matched = false;
+            for person in &roster.participants {
+                let by_id = canonicalize(&participant_id(person)) == canonical_target;
+                let by_jid = canonicalize(&person.jid.to_non_ad_string()) == canonical_target;
+                if by_id || by_jid {
+                    if person.is_connected() {
+                        return InviteTarget::AlreadyConnected;
+                    }
+                    matched = true;
+                }
+            }
+            return if matched {
+                InviteTarget::RingExisting
+            } else {
+                InviteTarget::InviteNew
+            };
         }
+        if canonicalize(&self.chat) == canonical_target {
+            InviteTarget::AlreadyConnected
+        } else {
+            InviteTarget::InviteNew
+        }
+    }
+
+    /// Whether `target` should be invited as new, re-rung, or skipped because
+    /// they are already connected in this call.
+    #[cfg(test)]
+    pub fn invite_target_state(&self, target: &Jid) -> InviteTarget {
+        self.invite_target_state_canonical(&target.to_non_ad_string(), str::to_owned)
     }
 
     /// When the call was placed or began to ring, Unix seconds.
@@ -5535,6 +5566,23 @@ mod tests {
             .expect("promotion emits an update");
         assert!(call.is_group());
         assert_eq!(promoted.group.unwrap().joined().count(), 2);
+    }
+
+    #[test]
+    fn invite_target_state_canonical_matches_lid_only_roster_entries() {
+        let mut call = Call::test_answered(PEER);
+        call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            1,
+            vec![member("200000000000001", true)],
+        ))));
+        let state = call.invite_target_state_canonical("15550002222@s.whatsapp.net", |id| {
+            if id == "200000000000001@lid" {
+                "15550002222@s.whatsapp.net".to_owned()
+            } else {
+                id.to_owned()
+            }
+        });
+        assert_eq!(state, InviteTarget::AlreadyConnected);
     }
 
     #[test]

@@ -592,9 +592,14 @@ impl Worker {
         let me = self.me();
         let mut seen = std::collections::HashSet::new();
         let mut targets = Vec::new();
+        let mut blocked = false;
         for chat in chats {
             let canonical = self.canonical_str(&chat);
             if canonical == me || !seen.insert(canonical.clone()) {
+                continue;
+            }
+            if self.blocklist.contains(&canonical) {
+                blocked = true;
                 continue;
             }
             let Some(jid) = Self::jid_of(&canonical) else {
@@ -603,11 +608,19 @@ impl Worker {
             if jid.is_group() {
                 continue;
             }
-            let state = runtime.call.invite_target_state(&jid);
+            let state = runtime
+                .call
+                .invite_target_state_canonical(&canonical, |id| self.canonical_str(id));
             let name = self.chat_name(&canonical, None);
             targets.push((jid, state, name));
         }
         if targets.is_empty() {
+            if blocked {
+                self.emit(Event::Error(
+                    crate::i18n::gettext(self.locale, "Unblock this contact to call them.")
+                        .into_owned(),
+                ));
+            }
             return;
         }
         let events = self.events.clone();

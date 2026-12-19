@@ -165,6 +165,7 @@ impl App {
                 crate::model::phone_of(id).is_some()
                     && app.me.as_deref() != Some(id)
                     && !excluded.contains(id)
+                    && !app.blocklist.contains(id)
                     && !app.chat(id).is_some_and(|chat| chat.locked)
             };
             for id in app.contacts.keys() {
@@ -628,6 +629,8 @@ impl App {
                 .collect();
             self.call_add_people_selected
                 .retain(|id| !joined.contains(id.as_str()));
+            let limit = self.call_invite_limit();
+            self.call_add_people_selected.truncate(limit);
         }
         if finished {
             if !was_live && self.call_surface_until.is_none() {
@@ -1082,15 +1085,19 @@ impl App {
                     self.call_add_people_selected.push(id);
                 }
             }
-            Action::InviteToCall(chats) => {
+            Action::InviteToCall(mut chats) => {
                 let allowed = crate::calls::group_calls_enabled()
                     && !self.call_is_private()
                     && self
                         .call
                         .as_ref()
                         .is_some_and(|call| call.phase.is_connected());
-                if allowed && !chats.is_empty() {
-                    self.send_call_command(Command::InviteToCall { chats });
+                if allowed {
+                    let limit = self.call_invite_limit();
+                    chats.truncate(limit);
+                    if !chats.is_empty() {
+                        self.send_call_command(Command::InviteToCall { chats });
+                    }
                 }
                 self.reset_call_add_people();
             }
@@ -2510,12 +2517,14 @@ mod tests {
             ("15550000002@s.whatsapp.net", "Alice", 400, false),
             ("15550000003@s.whatsapp.net", "Bob", 300, false),
             ("15550000004@s.whatsapp.net", "Secret", 200, true),
+            ("15550000005@s.whatsapp.net", "Blocked", 150, false),
         ] {
             let mut chat = Chat::new(id.into(), name.into());
             chat.last_activity = ts;
             chat.locked = locked;
             app.accounts[0].chats.push(chat);
         }
+        app.accounts[0].blocklist.ids = Some(["15550000005@s.whatsapp.net".to_owned()].into());
         // Account 2 contact must not leak into Account 1's call picker.
         app.accounts[1].contacts.insert(
             "15559999999@s.whatsapp.net".into(),
@@ -2569,6 +2578,59 @@ mod tests {
             cmd,
             Command::InviteToCall { chats }
                 if chats == &vec!["15550000002@s.whatsapp.net".to_owned()]
+        )));
+    }
+
+    #[test]
+    fn add_people_truncates_selection_when_capacity_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(dir.path());
+        let ctx = egui::Context::default();
+        let participant = |i: usize| crate::calls::Participant {
+            id: format!("1555000{i:04}@s.whatsapp.net"),
+            joined: true,
+            video: false,
+        };
+        let mut call = CallUpdate::placing(11, "120363000000000001@g.us".into(), false);
+        call.phase = CallPhase::Active;
+        call.group = Some(crate::calls::GroupCall {
+            participants: (1..=28).map(participant).collect(),
+            ..crate::calls::GroupCall::default()
+        });
+        app.handle_call_update(call.clone());
+        assert_eq!(app.call_invite_limit(), 3);
+
+        app.apply(Action::ToggleCallAddPeople, &ctx);
+        for id in [
+            "15550009001@s.whatsapp.net",
+            "15550009002@s.whatsapp.net",
+            "15550009003@s.whatsapp.net",
+        ] {
+            app.apply(Action::ToggleCallInviteCandidate(id.into()), &ctx);
+        }
+        assert_eq!(app.call_add_people_selected.len(), 3);
+
+        // One more person joins, shrinking remaining capacity from 3 to 2.
+        call.group
+            .as_mut()
+            .unwrap()
+            .participants
+            .push(participant(29));
+        app.handle_call_update(call);
+        assert_eq!(app.call_invite_limit(), 2);
+        assert_eq!(app.call_add_people_selected.len(), 2);
+
+        app.apply(
+            Action::InviteToCall(vec![
+                "15550009001@s.whatsapp.net".into(),
+                "15550009002@s.whatsapp.net".into(),
+                "15550009003@s.whatsapp.net".into(),
+            ]),
+            &ctx,
+        );
+        assert!(sent(&mut commands).iter().any(|cmd| matches!(
+            cmd,
+            Command::InviteToCall { chats } if chats.len() == 2
         )));
     }
 }

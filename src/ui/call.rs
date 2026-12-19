@@ -353,6 +353,23 @@ fn full_contents(app: &mut App, ui: &mut egui::Ui, screen: Rect, embedded: bool)
         && crate::calls::group_calls_enabled()
         && call.phase.is_connected()
         && !app.call_is_private();
+    // On narrow windows (down to CALL_WINDOW_MIN = 420pt), stack the picker
+    // above the full-width bottom control bar so all 5 controls stay visible.
+    if show_add_people && screen.width() < 600.0 {
+        let controls_band = CONTROL + PADDING * 1.5;
+        let panel_rect = Rect::from_min_max(
+            screen.min,
+            egui::pos2(screen.right(), screen.bottom() - controls_band),
+        );
+        add_people_panel(ui, app, &palette, panel_rect, embedded, true);
+        bottom_row(ui, screen.shrink(PADDING), CONTROL, |ui| {
+            controls(ui, app, &call, &palette)
+        });
+        if !embedded {
+            super::window_chrome_over(app, ui, false);
+        }
+        return;
+    }
     let (stage_screen, panel_rect) = if show_add_people {
         let panel_width = (screen.width() * 0.36)
             .clamp(240.0, 300.0)
@@ -387,28 +404,38 @@ fn full_contents(app: &mut App, ui: &mut egui::Ui, screen: Rect, embedded: bool)
         }
     });
     if let Some(panel_rect) = panel_rect {
-        add_people_panel(ui, app, &palette, panel_rect, embedded);
+        add_people_panel(ui, app, &palette, panel_rect, embedded, false);
     }
     if !embedded {
         super::window_chrome_over(app, ui, backdrop == Color32::BLACK && !show_add_people);
     }
 }
 
-/// Right-side panel for inviting contacts into the active call.
+/// Right-side (or stacked on narrow windows) panel for inviting contacts into
+/// the active call.
 fn add_people_panel(
     ui: &mut egui::Ui,
     app: &mut App,
     palette: &Palette,
     rect: Rect,
     embedded: bool,
+    stacked: bool,
 ) {
     let locale = app.locale;
     ui.painter().rect_filled(rect, 0.0, palette.surface);
-    ui.painter().vline(
-        rect.left(),
-        rect.y_range(),
-        egui::Stroke::new(1.0, palette.outline),
-    );
+    if stacked {
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom(),
+            egui::Stroke::new(1.0, palette.outline),
+        );
+    } else {
+        ui.painter().vline(
+            rect.left(),
+            rect.y_range(),
+            egui::Stroke::new(1.0, palette.outline),
+        );
+    }
     let top_inset = if !embedded && app.settings.custom_titlebar {
         theme::TOP_BAR_HEIGHT
     } else {
@@ -2941,5 +2968,119 @@ mod tests {
         out.textures_delta.clear();
         assert!(take_window_input(&ctx));
         assert!(!take_window_input(&ctx));
+    }
+
+    #[test]
+    fn add_people_panel_keeps_controls_visible_at_default_and_minimum_widths() {
+        for size in [CALL_WINDOW_DEFAULT, CALL_WINDOW_MIN] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, _) = App::headless(
+                crate::paths::AppDirs::under(dir.path()),
+                crate::settings::Settings::default(),
+            );
+            app.chats.push(crate::model::Chat::new(
+                "15550000001@s.whatsapp.net".into(),
+                "Peer".into(),
+            ));
+            app.chats.push(crate::model::Chat::new(
+                "15550000002@s.whatsapp.net".into(),
+                "Alice".into(),
+            ));
+            app.call_account = Some(app.account().id.clone());
+            app.call = Some(CallUpdate {
+                generation: 99,
+                chat: "15550000001@s.whatsapp.net".into(),
+                direction: crate::model::CallDirection::Outgoing,
+                video: false,
+                phase: CallPhase::Active,
+                started: Some(Instant::now()),
+                muted: false,
+                camera_on: false,
+                speaker_muted: false,
+                remote_video: false,
+                video_requested: false,
+                outcome: None,
+                peer_audio: None,
+                lost_devices: Vec::new(),
+                microphone: None,
+                speaker: None,
+                camera: None,
+                group: None,
+            });
+            app.call_add_people_open = true;
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            ctx.set_embed_viewports(true);
+            crate::theme::install(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(input, |ui| {
+                show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+            let tree = out
+                .platform_output
+                .accesskit_update
+                .expect("accessibility tree");
+            let all_labels: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+                .collect();
+            for expected in ["Add people", "Mute", "Hang up", "Alice"] {
+                let node = tree
+                    .nodes
+                    .iter()
+                    .find_map(|(_, node)| {
+                        node.label()
+                            .or_else(|| node.value())
+                            .is_some_and(|label| label.contains(expected))
+                            .then_some(node)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing {expected:?} at {size:?}; embed={} nodes={} got={all_labels:?}",
+                            ctx.embed_viewports(),
+                            tree.nodes.len()
+                        )
+                    });
+                if let Some(bounds) = node.bounds() {
+                    assert!(
+                        bounds.x1 <= f64::from(size.x) + 1.0
+                            && bounds.y1 <= f64::from(size.y) + 1.0,
+                        "{expected:?} clipped outside window {size:?}: {bounds:?}"
+                    );
+                }
+            }
+            // In narrow stacked mode, Hang up sits below the panel (non-overlapping).
+            let find_bounds = |name: &str| {
+                tree.nodes.iter().find_map(|(_, node)| {
+                    node.label()
+                        .is_some_and(|label| label == name)
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+            };
+            if let (Some(hang_up), Some(add_btn)) = (find_bounds("Hang up"), find_bounds("Add")) {
+                if size.x < 600.0 {
+                    assert!(
+                        hang_up.y0 >= add_btn.y1 - 1.0,
+                        "Hang up overlaps stacked panel at {size:?}: hang_up={hang_up:?} add_btn={add_btn:?}"
+                    );
+                } else {
+                    assert!(
+                        hang_up.x1 <= add_btn.x0 + 1.0,
+                        "Hang up overlaps side panel at {size:?}: hang_up={hang_up:?} add_btn={add_btn:?}"
+                    );
+                }
+            }
+        }
     }
 }

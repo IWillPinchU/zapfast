@@ -1631,6 +1631,20 @@ impl std::error::Error for Cancelled {}
 /// group has no call button, a call link is not joined, and an incoming group call does not take
 /// the screen: the window only says who is calling and to answer on the phone, and sends WhatsApp
 /// nothing, so the phone keeps ringing. Both ways stay compiled and tested.
+/// Maximum number of participants in a WhatsApp group call, including us.
+pub const MAX_CALL_PARTICIPANTS: usize = 32;
+
+/// How inviting a target JID should interact with the call's current roster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InviteTarget {
+    /// Already connected on the call.
+    AlreadyConnected,
+    /// Present in the authoritative group roster, but disconnected: re-ring them.
+    RingExisting,
+    /// Not yet on the roster (or still a 1:1 call): invite them.
+    InviteNew,
+}
+
 /// Read it through [`group_calls_enabled`], which tests can override on their own thread.
 pub const GROUP_CALLS_ENABLED: bool = true;
 
@@ -2531,6 +2545,16 @@ impl Call {
         self.group.is_some()
     }
 
+    /// Whether `target` should be invited as new, re-rung, or skipped because
+    /// they are already connected in this call.
+    pub fn invite_target_state(&self, target: &Jid) -> InviteTarget {
+        match self.group.as_ref().and_then(|roster| roster.member(target)) {
+            Some(person) if person.is_connected() => InviteTarget::AlreadyConnected,
+            Some(_) => InviteTarget::RingExisting,
+            None => InviteTarget::InviteNew,
+        }
+    }
+
     /// When the call was placed or began to ring, Unix seconds.
     pub fn began(&self) -> i64 {
         self.began
@@ -2867,15 +2891,19 @@ impl Call {
             );
             return None;
         }
-        if let Some(roster) = self.group.as_mut() {
+        if let CallAction::GroupUpdate { update } = action {
+            let promoted = self.group.is_none();
+            let changed = self
+                .group
+                .get_or_insert_with(GroupRoster::default)
+                .apply(update);
+            if !changed && !promoted {
+                return None;
+            }
+            return self.someone_answered().or_else(|| Some(self.update()));
+        }
+        if self.group.is_some() {
             match action {
-                // A newer roster: someone joined, left, or was asked in.
-                CallAction::GroupUpdate { update } => {
-                    if !roster.apply(update) {
-                        return None;
-                    }
-                    return self.someone_answered().or_else(|| Some(self.update()));
-                }
                 // One invited member's answer speaks for that member alone; the call goes on for
                 // everyone else, and the roster says who is on it. The library leaves the call
                 // registered for the same reason.
@@ -2942,9 +2970,13 @@ impl Call {
     /// Applies one media-plane event.
     pub fn media(&mut self, event: &CallEvent) -> Option<CallUpdate> {
         match event {
-            // The committed roster of a group call: who joined, who left.
+            // The committed roster of a group call (or a 1:1 call promoted to one).
             CallEvent::GroupUpdated(update) => {
-                let changed = self.group.as_mut()?.apply(update);
+                let promoted = self.group.is_none();
+                let changed = self
+                    .group
+                    .get_or_insert_with(GroupRoster::default)
+                    .apply(update);
                 if changed {
                     log::info!(
                         "[CALL] group roster call_id={} transaction={} joined={} listed={}",
@@ -2958,7 +2990,7 @@ impl Call {
                         update.participants.len()
                     );
                 }
-                if !changed {
+                if !changed && !promoted {
                     return None;
                 }
                 self.someone_answered().or_else(|| Some(self.update()))
@@ -5452,6 +5484,57 @@ mod tests {
             .expect("the call service ends it");
         assert_eq!(ended.phase, CallPhase::Ended);
         assert_eq!(ended.outcome, Some(CallOutcome::Answered));
+    }
+
+    #[test]
+    fn one_to_one_call_promotes_to_group_on_group_updated_event() {
+        let mut call = Call::test_answered(PEER);
+        assert!(!call.is_group());
+        let first: Jid = "200000000000001@lid".parse().unwrap();
+        let second: Jid = "200000000000002@lid".parse().unwrap();
+        let third: Jid = "200000000000003@lid".parse().unwrap();
+        assert_eq!(call.invite_target_state(&first), InviteTarget::InviteNew);
+
+        let promoted = call
+            .media(&CallEvent::GroupUpdated(Box::new(roster(
+                1,
+                vec![
+                    member("200000000000001", true),
+                    member("200000000000002", false),
+                ],
+            ))))
+            .expect("promotion emits an update");
+        assert!(call.is_group());
+        assert_eq!(promoted.group.unwrap().participants.len(), 2);
+        assert_eq!(
+            call.invite_target_state(&first),
+            InviteTarget::AlreadyConnected
+        );
+        assert_eq!(
+            call.invite_target_state(&second),
+            InviteTarget::RingExisting
+        );
+        assert_eq!(call.invite_target_state(&third), InviteTarget::InviteNew);
+    }
+
+    #[test]
+    fn one_to_one_call_promotes_to_group_on_group_update_signaling() {
+        let mut call = Call::test_answered(PEER);
+        call.call_id = CALL_ID.to_owned();
+        assert!(!call.is_group());
+        let promoted = call
+            .signaling(&CallAction::GroupUpdate {
+                update: Box::new(roster(
+                    1,
+                    vec![
+                        member("200000000000001", true),
+                        member("200000000000002", true),
+                    ],
+                )),
+            })
+            .expect("promotion emits an update");
+        assert!(call.is_group());
+        assert_eq!(promoted.group.unwrap().joined().count(), 2);
     }
 
     #[test]

@@ -560,6 +560,96 @@ impl Worker {
         }
     }
 
+    pub(super) fn invite_to_call(&mut self, chats: Vec<ChatId>) {
+        if !calls::group_calls_enabled() {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "Group calls are turned off in this build")
+                    .into_owned(),
+            ));
+            return;
+        }
+        let Some(runtime) = self.call.as_ref() else {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "No active call to invite people to")
+                    .into_owned(),
+            ));
+            return;
+        };
+        if !runtime.call.phase().is_connected() {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "Wait for the call to connect first")
+                    .into_owned(),
+            ));
+            return;
+        }
+        let Some(handle) = runtime.call.handle() else {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "Could not invite people to this call")
+                    .into_owned(),
+            ));
+            return;
+        };
+        let me = self.me();
+        let mut seen = std::collections::HashSet::new();
+        let mut targets = Vec::new();
+        for chat in chats {
+            let canonical = self.canonical_str(&chat);
+            if canonical == me || !seen.insert(canonical.clone()) {
+                continue;
+            }
+            let Some(jid) = Self::jid_of(&canonical) else {
+                continue;
+            };
+            if jid.is_group() {
+                continue;
+            }
+            let state = runtime.call.invite_target_state(&jid);
+            let name = self.chat_name(&canonical, None);
+            targets.push((jid, state, name));
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let locale = self.locale;
+        tokio::spawn(async move {
+            let mut invited = 0u32;
+            let mut failed = Vec::new();
+            for (jid, state, name) in targets {
+                let result = match state {
+                    calls::InviteTarget::AlreadyConnected => continue,
+                    calls::InviteTarget::RingExisting => handle.ring_participant(&jid).await,
+                    calls::InviteTarget::InviteNew => handle.invite_participant(&jid).await,
+                };
+                match result {
+                    Ok(()) => invited += 1,
+                    Err(error) => {
+                        log::warn!("[CALL] could not invite participant: {error}");
+                        failed.push(format!("{name}: {error}"));
+                    }
+                }
+            }
+            if !failed.is_empty() {
+                let _ = events.send(Event::Error(
+                    crate::i18n::gettext(locale, "Could not invite to call: {error}")
+                        .replace("{error}", &failed.join("; ")),
+                ));
+            } else if invited > 0 {
+                let _ = events.send(Event::Info(
+                    crate::i18n::ngettext(
+                        locale,
+                        "Invited {count} person to the call",
+                        "Invited {count} people to the call",
+                        invited,
+                    )
+                    .replace("{count}", &invited.to_string()),
+                ));
+            }
+            waker.wake();
+        });
+    }
+
     pub(super) async fn set_call_muted(&mut self, muted: bool) {
         let update = match self.call.as_mut() {
             Some(runtime) => runtime.call.set_muted(muted).await,

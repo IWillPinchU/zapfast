@@ -3035,6 +3035,14 @@ pub enum Action {
     DeclineCall,
     /// Ends the current call.
     HangupCall,
+    /// Opens or closes the "Add people" panel inside the call window.
+    ToggleCallAddPeople,
+    /// Closes the "Add people" panel inside the call window.
+    CloseCallAddPeople,
+    /// Selects or deselects a contact inside the call's "Add people" panel.
+    ToggleCallInviteCandidate(ChatId),
+    /// Invites the selected contacts into the current call.
+    InviteToCall(Vec<ChatId>),
     /// Mutes or unmutes the current call's microphone.
     SetCallMuted(bool),
     /// Silences the call's speaker here, or lets it play again; the peer is not told.

@@ -3695,8 +3695,8 @@ pub enum Action {
         chat: ChatId,
         seconds: u32,
     },
-    /// Asks for a folder for new downloads.
-    PickDownloadFolder,
+    /// Asks for a folder for new downloads of the given kind.
+    PickDownloadFolder(crate::settings::DownloadKind),
     /// Changes our display name and About text; `None` keeps the current one.
     SetProfile {
         name: Option<String>,
@@ -3728,8 +3728,13 @@ pub enum Action {
     PickGroupPicture(ChatId),
     /// Removes the group's photo.
     RemoveGroupPicture(ChatId),
-    /// Sets or resets (`None`) the folder for new downloads.
-    SetDownloadFolder(Option<PathBuf>),
+    /// Sets or resets (`None`) the folder for new downloads of the given kind.
+    SetDownloadFolder {
+        kind: crate::settings::DownloadKind,
+        folder: Option<PathBuf>,
+    },
+    /// Whether Save actions ask where to save each file instead of saving directly.
+    SetAskBeforeSaving(bool),
     /// Keeps archived chats archived when a new message comes, or not.
     SetKeepChatsArchived(bool),
     /// Saves the proxy setting and reconnects. Empty follows the environment.

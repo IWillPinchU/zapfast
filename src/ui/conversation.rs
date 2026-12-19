@@ -2809,6 +2809,7 @@ struct View<'a> {
     chat: &'a Chat,
     me: Option<&'a str>,
     auto_download: bool,
+    ask_before_saving: bool,
     connected: bool,
     account_receipts_off: bool,
     poll_voting: &'a HashSet<(ChatId, String)>,
@@ -3286,6 +3287,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         chat,
         me: app.me.as_deref(),
         auto_download: app.account().settings.auto_download,
+        ask_before_saving: app.settings.ask_before_saving,
         connected: app.link.is_connected(),
         account_receipts_off: app.account_receipts_off,
         poll_voting: &app.poll_voting,
@@ -7910,6 +7912,7 @@ pub(crate) fn list_menu(
         chat,
         me: app.me.as_deref(),
         auto_download: app.settings.auto_download,
+        ask_before_saving: app.settings.ask_before_saving,
         connected: app.link.is_connected(),
         poll_voting: &app.poll_voting,
         interactive_pending: &app.interactive_sending,
@@ -8419,7 +8422,14 @@ fn context_menu(
                     ui,
                     &palette,
                     Some(Icon::Download),
-                    &crate::i18n::gettext(view.locale, "Save as…"),
+                    &crate::i18n::gettext(
+                        view.locale,
+                        if view.ask_before_saving {
+                            "Save as…"
+                        } else {
+                            "Save"
+                        },
+                    ),
                 ) {
                     actions.push(Action::SaveAttachmentAs {
                         path: path.clone(),
@@ -14670,6 +14680,7 @@ END:VCARD"
             chat: &chat,
             me: None,
             auto_download: app.settings.auto_download,
+            ask_before_saving: app.settings.ask_before_saving,
             connected: false,
             poll_voting: &app.poll_voting,
             interactive_pending: &app.interactive_sending,

@@ -739,8 +739,8 @@ pub enum Command {
         seconds: u32,
         result: Result<(String, i64), String>,
     },
-    /// Asks for a folder for new downloads.
-    PickDownloadFolder,
+    /// Asks for a folder for new downloads of the given kind.
+    PickDownloadFolder(crate::settings::DownloadKind),
     /// Asks for a wallpaper image and copies it into the state directory.
     PickWallpaperImage,
     /// Deletes the copied wallpaper image.
@@ -834,8 +834,8 @@ pub enum Command {
         about: Option<String>,
         picture: bool,
     },
-    /// Where new downloads go; `None` is the cache.
-    SetDownloadFolder(Option<std::path::PathBuf>),
+    /// Where new downloads go and whether Save asks before writing.
+    SetDownloadDestinations(crate::settings::DownloadDestinations),
     /// The microphone, speaker and camera picked in Settings, for the calls this account makes
     /// and answers from now on. A call already up keeps the devices it has.
     SetPreferredDevices(crate::settings::DevicePreferences),
@@ -1664,8 +1664,11 @@ pub enum Event {
         chat: ChatId,
         path: std::path::PathBuf,
     },
-    /// A folder chosen for new downloads.
-    DownloadFolderPicked(std::path::PathBuf),
+    /// A folder chosen for new downloads of the given kind.
+    DownloadFolderPicked {
+        kind: crate::settings::DownloadKind,
+        path: std::path::PathBuf,
+    },
     /// The copy of a chosen wallpaper image, or why it could not be used.
     WallpaperImagePicked(Result<std::path::PathBuf, String>),
     /// An audio file chosen as a notification sound.

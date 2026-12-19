@@ -1582,11 +1582,11 @@ impl App {
             })
             .ok();
         app.apply_device_preferences();
-        let folder = app.settings.download_folder.clone();
+        let destinations = app.settings.download_destinations();
         for account in &app.accounts {
             account
                 .backend
-                .send(Command::SetDownloadFolder(folder.clone()));
+                .send(Command::SetDownloadDestinations(destinations.clone()));
             account.backend.send(Command::SetKeepChatsArchived(
                 app.settings.keep_chats_archived,
             ));
@@ -2256,8 +2256,8 @@ impl App {
                 }
             }
         };
-        account.backend.send(Command::SetDownloadFolder(
-            self.settings.download_folder.clone(),
+        account.backend.send(Command::SetDownloadDestinations(
+            self.settings.download_destinations(),
         ));
         account
             .backend
@@ -5320,9 +5320,12 @@ impl App {
                     sound: Some(crate::settings::NotificationSound::Custom(path)),
                 });
             }
-            Event::DownloadFolderPicked(path) => {
+            Event::DownloadFolderPicked { kind, path } => {
                 if live {
-                    self.actions.push(Action::SetDownloadFolder(Some(path)));
+                    self.actions.push(Action::SetDownloadFolder {
+                        kind,
+                        folder: Some(path),
+                    });
                 }
             }
             Event::WallpaperImagePicked(Ok(path)) => {
@@ -10898,7 +10901,9 @@ impl App {
                     .send(Command::PickNotificationSound { mention });
             }
             Action::PreviewSound(sound) => crate::notify::play_sound(sound),
-            Action::PickDownloadFolder => self.backend.send(Command::PickDownloadFolder),
+            Action::PickDownloadFolder(kind) => {
+                self.backend.send(Command::PickDownloadFolder(kind));
+            }
             Action::SetProfile { name, about } => {
                 self.backend.send(Command::SetProfile { name, about });
             }
@@ -11055,13 +11060,24 @@ impl App {
                 self.backend
                     .send(Command::SetDisappearingTimer { chat, seconds });
             }
-            Action::SetDownloadFolder(folder) => {
-                self.settings.download_folder = folder.clone();
+            Action::SetDownloadFolder { kind, folder } => {
+                self.settings.set_download_folder_for(kind, folder);
                 self.mark_settings_dirty();
+                let destinations = self.settings.download_destinations();
                 for account in &self.accounts {
                     account
                         .backend
-                        .send(Command::SetDownloadFolder(folder.clone()));
+                        .send(Command::SetDownloadDestinations(destinations.clone()));
+                }
+            }
+            Action::SetAskBeforeSaving(ask) => {
+                self.settings.ask_before_saving = ask;
+                self.mark_settings_dirty();
+                let destinations = self.settings.download_destinations();
+                for account in &self.accounts {
+                    account
+                        .backend
+                        .send(Command::SetDownloadDestinations(destinations.clone()));
                 }
             }
             Action::SetKeepChatsArchived(keep) => {
@@ -13820,7 +13836,8 @@ fn allowed_while_locked(action: &Action) -> bool {
             | Action::SettingsChanged
             | Action::SetChatSound { .. }
             | Action::SetNotificationSound { .. }
-            | Action::SetDownloadFolder(_)
+            | Action::SetDownloadFolder { .. }
+            | Action::SetAskBeforeSaving(_)
     )
 }
 
@@ -17122,13 +17139,28 @@ mod tests {
         let (mut app, mut commands) = two_accounts(directory.path());
         let ctx = egui::Context::default();
         let folder = directory.path().join("Downloads");
-        app.apply(Action::SetDownloadFolder(Some(folder.clone())), &ctx);
+        app.apply(
+            Action::SetDownloadFolder {
+                kind: crate::settings::DownloadKind::Downloads,
+                folder: Some(folder.clone()),
+            },
+            &ctx,
+        );
         assert!(
             std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
                 command,
-                Command::SetDownloadFolder(Some(ref chosen)) if *chosen == folder
+                Command::SetDownloadDestinations(ref destinations)
+                    if destinations.downloads.as_ref() == Some(&folder)
             )),
             "the hidden account downloads there too"
+        );
+        app.apply(Action::SetAskBeforeSaving(true), &ctx);
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
+                command,
+                Command::SetDownloadDestinations(ref destinations) if destinations.ask_before_saving
+            )),
+            "the hidden account receives save-dialog preference too"
         );
         app.apply(Action::SetKeepChatsArchived(false), &ctx);
         assert!(

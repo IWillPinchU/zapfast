@@ -415,6 +415,62 @@ pub enum NotificationSound {
     Custom(std::path::PathBuf),
 }
 
+/// Which download destination folder a setting or attachment targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DownloadKind {
+    /// Default / fallback downloads folder (also used for direct Save actions).
+    Downloads,
+    /// Photos, videos, GIFs, and audio / voice messages.
+    Media,
+    /// Document attachments.
+    Documents,
+    /// Sticker attachments.
+    Stickers,
+}
+
+/// Process-wide download destination folders and save-dialog preference.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DownloadDestinations {
+    pub downloads: Option<std::path::PathBuf>,
+    pub media: Option<std::path::PathBuf>,
+    pub documents: Option<std::path::PathBuf>,
+    pub stickers: Option<std::path::PathBuf>,
+    pub ask_before_saving: bool,
+}
+
+impl DownloadDestinations {
+    /// Returns the configured destination root for `kind`, falling back to
+    /// the general Downloads folder for specific categories.
+    pub fn root_for(&self, kind: DownloadKind) -> Option<&Path> {
+        match kind {
+            DownloadKind::Downloads => self.downloads.as_deref(),
+            DownloadKind::Media => self.media.as_deref().or(self.downloads.as_deref()),
+            DownloadKind::Documents => self.documents.as_deref().or(self.downloads.as_deref()),
+            DownloadKind::Stickers => self.stickers.as_deref().or(self.downloads.as_deref()),
+        }
+    }
+
+    /// The folder used for direct Save actions when not asking where to save:
+    /// the configured Downloads folder, or the platform's Downloads directory.
+    pub fn direct_save_dir(&self) -> Option<std::path::PathBuf> {
+        self.downloads.clone().or_else(|| {
+            directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+        })
+    }
+
+    /// Every configured destination root.
+    pub fn roots(&self) -> impl Iterator<Item = &Path> {
+        [
+            self.downloads.as_deref(),
+            self.media.as_deref(),
+            self.documents.as_deref(),
+            self.stickers.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -507,6 +563,18 @@ pub struct Settings {
     /// Folder for new downloads. `None` keeps them in the cache. Files
     /// already downloaded stay where they are when this changes.
     pub download_folder: Option<std::path::PathBuf>,
+    /// Folder for new photo, video, GIF, and audio downloads. `None` falls
+    /// back to `download_folder`, then the cache.
+    pub media_download_folder: Option<std::path::PathBuf>,
+    /// Folder for new document downloads. `None` falls back to
+    /// `download_folder`, then the cache.
+    pub document_download_folder: Option<std::path::PathBuf>,
+    /// Folder for new sticker downloads. `None` falls back to
+    /// `download_folder`, then the cache.
+    pub sticker_download_folder: Option<std::path::PathBuf>,
+    /// Ask where to save each file before saving. When off, Save copies
+    /// directly into the Downloads folder without opening a file dialog.
+    pub ask_before_saving: bool,
     /// Archived chats stay archived when a message arrives or is sent, as
     /// with the phone's "Keep chats archived". Off, a new message brings the
     /// chat back to the list.
@@ -714,6 +782,10 @@ impl Default for Settings {
             mention_sound: NotificationSound::Alert,
             group_sounds: true,
             download_folder: None,
+            media_download_folder: None,
+            document_download_folder: None,
+            sticker_download_folder: None,
+            ask_before_saving: false,
             keep_chats_archived: true,
             proxy: String::new(),
             check_for_updates: true,
@@ -775,6 +847,38 @@ impl Settings {
             None
         };
         theme.map(|theme| theme.palette)
+    }
+
+    pub fn download_destinations(&self) -> DownloadDestinations {
+        DownloadDestinations {
+            downloads: self.download_folder.clone(),
+            media: self.media_download_folder.clone(),
+            documents: self.document_download_folder.clone(),
+            stickers: self.sticker_download_folder.clone(),
+            ask_before_saving: self.ask_before_saving,
+        }
+    }
+
+    pub fn download_folder_for(&self, kind: DownloadKind) -> Option<&Path> {
+        match kind {
+            DownloadKind::Downloads => self.download_folder.as_deref(),
+            DownloadKind::Media => self.media_download_folder.as_deref(),
+            DownloadKind::Documents => self.document_download_folder.as_deref(),
+            DownloadKind::Stickers => self.sticker_download_folder.as_deref(),
+        }
+    }
+
+    pub fn set_download_folder_for(
+        &mut self,
+        kind: DownloadKind,
+        folder: Option<std::path::PathBuf>,
+    ) {
+        match kind {
+            DownloadKind::Downloads => self.download_folder = folder,
+            DownloadKind::Media => self.media_download_folder = folder,
+            DownloadKind::Documents => self.document_download_folder = folder,
+            DownloadKind::Stickers => self.sticker_download_folder = folder,
+        }
     }
 
     /// Returns the user key, built-in key, or `None`.
@@ -1744,6 +1848,79 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let roster = AccountRoster::load(&dir.path().join("accounts.json")).unwrap();
         assert_eq!(roster, AccountRoster::default());
+    }
+}
+
+#[cfg(test)]
+mod download_destination_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn category_folders_fall_back_to_downloads() {
+        let downloads = PathBuf::from("/tmp/downloads");
+        let media = PathBuf::from("/tmp/media");
+        let documents = PathBuf::from("/tmp/docs");
+        let stickers = PathBuf::from("/tmp/stickers");
+
+        let dest = DownloadDestinations {
+            downloads: Some(downloads.clone()),
+            media: None,
+            documents: Some(documents.clone()),
+            stickers: None,
+            ask_before_saving: false,
+        };
+        assert_eq!(dest.root_for(DownloadKind::Downloads), Some(downloads.as_path()));
+        assert_eq!(dest.root_for(DownloadKind::Media), Some(downloads.as_path()));
+        assert_eq!(dest.root_for(DownloadKind::Documents), Some(documents.as_path()));
+        assert_eq!(dest.root_for(DownloadKind::Stickers), Some(downloads.as_path()));
+
+        let overrides = DownloadDestinations {
+            downloads: Some(downloads.clone()),
+            media: Some(media.clone()),
+            documents: Some(documents.clone()),
+            stickers: Some(stickers.clone()),
+            ask_before_saving: true,
+        };
+        assert_eq!(overrides.root_for(DownloadKind::Downloads), Some(downloads.as_path()));
+        assert_eq!(overrides.root_for(DownloadKind::Media), Some(media.as_path()));
+        assert_eq!(overrides.root_for(DownloadKind::Documents), Some(documents.as_path()));
+        assert_eq!(overrides.root_for(DownloadKind::Stickers), Some(stickers.as_path()));
+        assert_eq!(overrides.roots().count(), 4);
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_new_download_fields() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"download_folder":"/tmp/legacy-dl"}"#).unwrap();
+        assert_eq!(
+            settings.download_folder.as_deref(),
+            Some(Path::new("/tmp/legacy-dl"))
+        );
+        assert_eq!(settings.media_download_folder, None);
+        assert_eq!(settings.document_download_folder, None);
+        assert_eq!(settings.sticker_download_folder, None);
+        assert!(!settings.ask_before_saving);
+    }
+
+    #[test]
+    fn set_and_get_download_folder_for_each_kind() {
+        let mut settings = Settings::default();
+        for (kind, path) in [
+            (DownloadKind::Downloads, PathBuf::from("/dl")),
+            (DownloadKind::Media, PathBuf::from("/media")),
+            (DownloadKind::Documents, PathBuf::from("/docs")),
+            (DownloadKind::Stickers, PathBuf::from("/stickers")),
+        ] {
+            settings.set_download_folder_for(kind, Some(path.clone()));
+            assert_eq!(settings.download_folder_for(kind), Some(path.as_path()));
+        }
+        settings.set_download_folder_for(DownloadKind::Media, None);
+        assert_eq!(settings.download_folder_for(DownloadKind::Media), None);
+        assert_eq!(
+            settings.download_destinations().root_for(DownloadKind::Media),
+            Some(Path::new("/dl"))
+        );
     }
 }
 

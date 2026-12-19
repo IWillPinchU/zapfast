@@ -493,13 +493,21 @@ fn header(
                             .and_then(|name| name.to_str())
                             .unwrap_or("attachment")
                             .to_owned();
+                        let save_label = crate::i18n::gettext(
+                            app.locale,
+                            if app.settings.ask_before_saving {
+                                "Save as…"
+                            } else {
+                                "Save"
+                            },
+                        );
                         if theme::icon_button(
                             ui,
                             Icon::Download,
                             18.0,
                             palette.secondary,
                             palette.text,
-                            crate::i18n::gettext(app.locale, "Save as…").as_ref(),
+                            save_label.as_ref(),
                         )
                         .clicked()
                         {
@@ -689,7 +697,14 @@ fn still(
                         // picture itself: copy it, save it, or hand it to
                         // another app.
                         let copy_label = crate::i18n::gettext(app.locale, "Copy image");
-                        let save_label = crate::i18n::gettext(app.locale, "Save as…");
+                        let save_label = crate::i18n::gettext(
+                            app.locale,
+                            if app.settings.ask_before_saving {
+                                "Save as…"
+                            } else {
+                                "Save"
+                            },
+                        );
                         let open_label = crate::i18n::gettext(app.locale, "Open in another app");
                         fastframe_ui::Menu::new().min_width(180.0).show_context(
                             &image_response,

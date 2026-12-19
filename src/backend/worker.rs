@@ -1400,7 +1400,7 @@ pub async fn run(
         group_info_tries: HashMap::new(),
         group_info_retry: Vec::new(),
         presence_subscribed: HashSet::new(),
-        download_folder: None,
+        download_destinations: crate::settings::DownloadDestinations::default(),
         cleaned_download_folders: HashSet::new(),
         keep_chats_archived: true,
         phone_unarchive_chats,
@@ -2013,8 +2013,8 @@ struct Worker {
     /// Next retry time for failed group metadata requests.
     group_info_retry: Vec<(Instant, String)>,
     presence_subscribed: HashSet<String>,
-    /// Chosen folder for new downloads, when not the cache.
-    download_folder: Option<PathBuf>,
+    /// Chosen folders for new downloads and save-dialog preference.
+    download_destinations: crate::settings::DownloadDestinations,
     /// Clean each chosen root once, before this worker can start downloads there.
     cleaned_download_folders: HashSet<PathBuf>,
     /// Settings' "Keep chats archived", for an account whose phone has not
@@ -3853,11 +3853,12 @@ impl Worker {
         }
     }
 
-    /// New downloads use account/chat folders inside the chosen destination.
-    /// An unavailable destination falls back to the cache, so an unplugged
-    /// drive does not stop downloads.
-    fn download_dir(&self, chat: &str) -> PathBuf {
-        if let Some(root) = &self.download_folder {
+    /// New downloads use account/chat folders inside the chosen destination
+    /// for `kind` (falling back to the general Downloads folder). An
+    /// unavailable destination falls back to the cache, so an unplugged drive
+    /// does not stop downloads.
+    fn download_dir(&self, chat: &str, kind: crate::settings::DownloadKind) -> PathBuf {
+        if let Some(root) = self.download_destinations.root_for(kind) {
             let chat = self.canonical_str(chat);
             let name = self
                 .contact_name(&chat)
@@ -8654,15 +8655,19 @@ impl Worker {
                 }
             }
             Command::SetPreferredDevices(devices) => self.preferred_devices = devices,
-            Command::SetDownloadFolder(folder) => {
+            Command::SetDownloadDestinations(destinations) => {
                 // Interrupted downloads leave hidden staging files behind.
-                if let Some(folder) = &folder
-                    && self.cleaned_download_folders.insert(folder.clone())
-                {
-                    discard_attachment_staging(folder);
-                    download_folders::discard_staging(folder, &self.dirs.id, self.me_pn.as_deref());
+                for folder in destinations.roots() {
+                    if self.cleaned_download_folders.insert(folder.to_path_buf()) {
+                        discard_attachment_staging(folder);
+                        download_folders::discard_staging(
+                            folder,
+                            &self.dirs.id,
+                            self.me_pn.as_deref(),
+                        );
+                    }
                 }
-                self.download_folder = folder;
+                self.download_destinations = destinations;
             }
             Command::SetKeepChatsArchived(keep) => self.keep_chats_archived = keep,
             Command::Resumed => self.resumed(),
@@ -8695,20 +8700,23 @@ impl Worker {
                     }
                 });
             }
-            Command::PickDownloadFolder => {
+            Command::PickDownloadFolder(kind) => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
                 let locale = self.locale;
+                let title = match kind {
+                    crate::settings::DownloadKind::Downloads => "Choose a folder for downloads",
+                    crate::settings::DownloadKind::Media => "Choose a folder for media",
+                    crate::settings::DownloadKind::Documents => "Choose a folder for documents",
+                    crate::settings::DownloadKind::Stickers => "Choose a folder for stickers",
+                };
 
                 tokio::task::spawn_blocking(move || {
                     if let Some(path) = rfd::FileDialog::new()
-                        .set_title(crate::i18n::gettext(
-                            locale,
-                            "Choose a folder for downloads",
-                        ))
+                        .set_title(crate::i18n::gettext(locale, title))
                         .pick_folder()
                     {
-                        let _ = events.send(Event::DownloadFolderPicked(path));
+                        let _ = events.send(Event::DownloadFolderPicked { kind, path });
                         waker.wake();
                     }
                 });
@@ -8938,38 +8946,68 @@ impl Worker {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
                 let locale = self.locale;
+                let ask_before_saving = self.download_destinations.ask_before_saving;
+                let default_dir = self.download_destinations.direct_save_dir();
 
                 tokio::task::spawn_blocking(move || {
-                    let mut dialog = rfd::FileDialog::new()
-                        .set_title(crate::i18n::gettext(locale, "Save attachment"))
-                        .set_file_name(&name);
-                    if let Some(downloads) = directories::UserDirs::new()
-                        .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+                    let event = if !ask_before_saving
+                        && let Some(folder) = default_dir.as_deref()
                     {
-                        dialog = dialog.set_directory(downloads);
-                    }
-                    // Cancelling the dialog saves nothing and says nothing.
-                    let Some(target) = dialog.save_file() else {
-                        return;
-                    };
-                    let event = match copy_unless_same_file(&source, &target) {
-                        Ok(()) => Event::Info(
-                            crate::i18n::gettext(locale, "Saved {}").replacen(
-                                "{}",
-                                &target
-                                    .file_name()
-                                    .map_or_else(
-                                        || name.clone(),
-                                        |name| name.to_string_lossy().into_owned(),
-                                    )
-                                    .to_string(),
-                                1,
+                        match save_attachment_directly(&source, folder, &name) {
+                            Ok(target) => Event::Info(
+                                crate::i18n::gettext(locale, "Saved {}").replacen(
+                                    "{}",
+                                    &target
+                                        .file_name()
+                                        .map_or_else(
+                                            || name.clone(),
+                                            |name| name.to_string_lossy().into_owned(),
+                                        )
+                                        .to_string(),
+                                    1,
+                                ),
                             ),
-                        ),
-                        Err(error) => Event::Error(
-                            crate::i18n::gettext(locale, "Could not save the attachment: {error}")
+                            Err(error) => Event::Error(
+                                crate::i18n::gettext(
+                                    locale,
+                                    "Could not save the attachment: {error}",
+                                )
                                 .replace("{error}", &error.to_string()),
-                        ),
+                            ),
+                        }
+                    } else {
+                        let mut dialog = rfd::FileDialog::new()
+                            .set_title(crate::i18n::gettext(locale, "Save attachment"))
+                            .set_file_name(&name);
+                        if let Some(downloads) = default_dir {
+                            dialog = dialog.set_directory(downloads);
+                        }
+                        // Cancelling the dialog saves nothing and says nothing.
+                        let Some(target) = dialog.save_file() else {
+                            return;
+                        };
+                        match copy_unless_same_file(&source, &target) {
+                            Ok(()) => Event::Info(
+                                crate::i18n::gettext(locale, "Saved {}").replacen(
+                                    "{}",
+                                    &target
+                                        .file_name()
+                                        .map_or_else(
+                                            || name.clone(),
+                                            |name| name.to_string_lossy().into_owned(),
+                                        )
+                                        .to_string(),
+                                    1,
+                                ),
+                            ),
+                            Err(error) => Event::Error(
+                                crate::i18n::gettext(
+                                    locale,
+                                    "Could not save the attachment: {error}",
+                                )
+                                .replace("{error}", &error.to_string()),
+                            ),
+                        }
                     };
                     let _ = events.send(event);
                     waker.wake();
@@ -9029,17 +9067,35 @@ impl Worker {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
                 let locale = self.locale;
+                let ask_before_saving = self.download_destinations.ask_before_saving;
+                let default_dir = self.download_destinations.direct_save_dir();
 
                 tokio::task::spawn_blocking(move || {
-                    let mut dialog = rfd::FileDialog::new()
-                        .set_title(crate::i18n::gettext(locale, "Save album"));
-                    if let Some(downloads) = directories::UserDirs::new()
-                        .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+                    let folder = if !ask_before_saving
+                        && let Some(folder) = default_dir
                     {
-                        dialog = dialog.set_directory(downloads);
-                    }
-                    let Some(folder) = dialog.pick_folder() else {
-                        return;
+                        if let Err(error) = std::fs::create_dir_all(&folder) {
+                            let _ = events.send(Event::Error(
+                                crate::i18n::gettext(
+                                    locale,
+                                    "Could not save the attachment: {error}",
+                                )
+                                .replace("{error}", &error.to_string()),
+                            ));
+                            waker.wake();
+                            return;
+                        }
+                        folder
+                    } else {
+                        let mut dialog = rfd::FileDialog::new()
+                            .set_title(crate::i18n::gettext(locale, "Save album"));
+                        if let Some(downloads) = default_dir {
+                            dialog = dialog.set_directory(downloads);
+                        }
+                        let Some(folder) = dialog.pick_folder() else {
+                            return;
+                        };
+                        folder
                     };
                     let mut saved = 0usize;
                     let mut failed = Vec::new();
@@ -11572,46 +11628,55 @@ impl Worker {
                 return;
             }
         };
-        let (downloadable, mime, file_name): (Box<dyn Downloadable>, String, Option<String>) =
-            if let Some(image) = base.image_message.as_option() {
-                (
-                    Box::new(image.clone()),
-                    image.mimetype.clone().unwrap_or_default(),
-                    None,
-                )
-            } else if let Some(video) = base
-                .video_message
-                .as_option()
-                .or(base.ptv_message.as_option())
-            {
-                (
-                    Box::new(video.clone()),
-                    video.mimetype.clone().unwrap_or_default(),
-                    None,
-                )
-            } else if let Some(audio) = base.audio_message.as_option() {
-                (
-                    Box::new(audio.clone()),
-                    audio.mimetype.clone().unwrap_or_default(),
-                    None,
-                )
-            } else if let Some(document) = base.document_message.as_option() {
-                (
-                    Box::new(document.clone()),
-                    document.mimetype.clone().unwrap_or_default(),
-                    document.file_name.clone(),
-                )
-            } else if let Some(sticker) = sticker_of(&base) {
-                (
-                    Box::new(sticker.clone()),
-                    if base.lottie_sticker_message.is_set() || sticker.is_lottie == Some(true) {
-                        "application/was".to_owned()
-                    } else {
-                        sticker.mimetype.clone().unwrap_or_default()
-                    },
-                    None,
-                )
-            } else {
+        let (downloadable, mime, file_name, download_kind): (
+            Box<dyn Downloadable>,
+            String,
+            Option<String>,
+            crate::settings::DownloadKind,
+        ) = if let Some(image) = base.image_message.as_option() {
+            (
+                Box::new(image.clone()),
+                image.mimetype.clone().unwrap_or_default(),
+                None,
+                crate::settings::DownloadKind::Media,
+            )
+        } else if let Some(video) = base
+            .video_message
+            .as_option()
+            .or(base.ptv_message.as_option())
+        {
+            (
+                Box::new(video.clone()),
+                video.mimetype.clone().unwrap_or_default(),
+                None,
+                crate::settings::DownloadKind::Media,
+            )
+        } else if let Some(audio) = base.audio_message.as_option() {
+            (
+                Box::new(audio.clone()),
+                audio.mimetype.clone().unwrap_or_default(),
+                None,
+                crate::settings::DownloadKind::Media,
+            )
+        } else if let Some(document) = base.document_message.as_option() {
+            (
+                Box::new(document.clone()),
+                document.mimetype.clone().unwrap_or_default(),
+                document.file_name.clone(),
+                crate::settings::DownloadKind::Documents,
+            )
+        } else if let Some(sticker) = sticker_of(&base) {
+            (
+                Box::new(sticker.clone()),
+                if base.lottie_sticker_message.is_set() || sticker.is_lottie == Some(true) {
+                    "application/was".to_owned()
+                } else {
+                    sticker.mimetype.clone().unwrap_or_default()
+                },
+                None,
+                crate::settings::DownloadKind::Stickers,
+            )
+        } else {
                 self.downloaded(
                     chat,
                     id,
@@ -11717,7 +11782,7 @@ impl Worker {
             }
             None
         };
-        let dir = self.download_dir(&chat);
+        let dir = self.download_dir(&chat, download_kind);
         let cache = self.dirs.media_cache_dir();
         // In the reader's own folder a document keeps the name it was sent
         // with (#363); the cache keeps names unique by message.
@@ -14151,6 +14216,13 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Ensures `folder` exists and copies `source` there under a unique filename
+/// derived from `name` without overwriting existing files.
+fn save_attachment_directly(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    save_album_copy(source, folder, name)
 }
 
 /// Converts optional protocol dimensions and file size into local attachment metadata.
@@ -19973,14 +20045,22 @@ mod tests {
         let root = std::env::temp_dir().join(format!("zapfast-downloads-{}", std::process::id()));
         let chosen = root.join("Downloads/WhatsApp");
         worker
-            .handle_command(Command::SetDownloadFolder(Some(chosen.clone())))
+            .handle_command(Command::SetDownloadDestinations(
+                crate::settings::DownloadDestinations {
+                    downloads: Some(chosen.clone()),
+                    ..Default::default()
+                },
+            ))
             .await;
         let chat = "200@s.whatsapp.net";
         worker.archive.ensure_chat(chat, "Alice").unwrap();
         let expected =
             download_folders::account_folder(&chosen, &worker.dirs.id, worker.me_pn.as_deref())
                 .join("Alice");
-        assert_eq!(worker.download_dir(chat), expected);
+        assert_eq!(
+            worker.download_dir(chat, crate::settings::DownloadKind::Downloads),
+            expected
+        );
         assert!(
             expected.is_dir(),
             "account and chat folders are created when needed"
@@ -19988,11 +20068,144 @@ mod tests {
         assert!(chosen.is_dir(), "the folder is created when needed");
         // A folder that cannot exist, such as one below a file, falls back.
         std::fs::write(root.join("file"), b"").unwrap();
-        worker.download_folder = Some(root.join("file/inside"));
-        assert_eq!(worker.download_dir(chat), worker.dirs.media_cache_dir());
-        worker.download_folder = None;
-        assert_eq!(worker.download_dir(chat), worker.dirs.media_cache_dir());
+        worker.download_destinations.downloads = Some(root.join("file/inside"));
+        assert_eq!(
+            worker.download_dir(chat, crate::settings::DownloadKind::Downloads),
+            worker.dirs.media_cache_dir()
+        );
+        worker.download_destinations.downloads = None;
+        assert_eq!(
+            worker.download_dir(chat, crate::settings::DownloadKind::Downloads),
+            worker.dirs.media_cache_dir()
+        );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn category_download_folders_route_and_fall_back() {
+        use crate::settings::{DownloadDestinations, DownloadKind};
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("Downloads");
+        let media = root.path().join("Media");
+        let stickers = root.path().join("Stickers");
+        worker
+            .handle_command(Command::SetDownloadDestinations(DownloadDestinations {
+                downloads: Some(downloads.clone()),
+                media: Some(media.clone()),
+                documents: None,
+                stickers: Some(stickers.clone()),
+                ask_before_saving: false,
+            }))
+            .await;
+        let chat = "200@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Alice").unwrap();
+        let expected = |base: &Path| {
+            download_folders::account_folder(base, &worker.dirs.id, worker.me_pn.as_deref())
+                .join("Alice")
+        };
+        assert_eq!(worker.download_dir(chat, DownloadKind::Media), expected(&media));
+        assert_eq!(
+            worker.download_dir(chat, DownloadKind::Documents),
+            expected(&downloads)
+        );
+        assert_eq!(
+            worker.download_dir(chat, DownloadKind::Stickers),
+            expected(&stickers)
+        );
+        assert_eq!(
+            worker.download_dir(chat, DownloadKind::Downloads),
+            expected(&downloads)
+        );
+    }
+
+    #[test]
+    fn save_attachment_directly_creates_folder_and_avoids_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.pdf");
+        std::fs::write(&source, b"first").unwrap();
+        let dest = root.path().join("nested/Downloads");
+
+        let saved_one = save_attachment_directly(&source, &dest, "report.pdf").unwrap();
+        assert_eq!(saved_one, dest.join("report.pdf"));
+        assert_eq!(std::fs::read(&saved_one).unwrap(), b"first");
+
+        std::fs::write(&source, b"second").unwrap();
+        let saved_two = save_attachment_directly(&source, &dest, "report.pdf").unwrap();
+        assert_eq!(saved_two, dest.join("report (2).pdf"));
+        assert_eq!(std::fs::read(&saved_one).unwrap(), b"first");
+        assert_eq!(std::fs::read(&saved_two).unwrap(), b"second");
+    }
+
+    #[tokio::test]
+    async fn save_commands_write_directly_when_ask_before_saving_is_off() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("DirectDownloads");
+        let source = root.path().join("photo.jpg");
+        std::fs::write(&source, b"jpeg-bytes").unwrap();
+        worker
+            .handle_command(Command::SetDownloadDestinations(
+                crate::settings::DownloadDestinations {
+                    downloads: Some(downloads.clone()),
+                    ask_before_saving: false,
+                    ..Default::default()
+                },
+            ))
+            .await;
+
+        worker
+            .handle_command(Command::SaveAttachmentAs {
+                source: source.clone(),
+                name: "photo.jpg".into(),
+            })
+            .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let event = loop {
+            if let Ok(event) = events.try_recv() {
+                break event;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for direct SaveAttachmentAs event"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(matches!(event, Event::Info(ref text) if text.contains("photo.jpg")));
+        assert_eq!(
+            std::fs::read(downloads.join("photo.jpg")).unwrap(),
+            b"jpeg-bytes"
+        );
+
+        let second_source = root.path().join("clip.mp4");
+        std::fs::write(&second_source, b"mp4-bytes").unwrap();
+        worker
+            .handle_command(Command::SaveAttachments {
+                files: vec![
+                    (source, "photo.jpg".into()),
+                    (second_source, "clip.mp4".into()),
+                ],
+            })
+            .await;
+        let event = loop {
+            if let Ok(event) = events.try_recv() {
+                break event;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for direct SaveAttachments event"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(matches!(event, Event::Info(ref text) if text.contains('2')));
+        assert_eq!(
+            std::fs::read(downloads.join("photo (2).jpg")).unwrap(),
+            b"jpeg-bytes"
+        );
+        assert_eq!(
+            std::fs::read(downloads.join("clip.mp4")).unwrap(),
+            b"mp4-bytes"
+        );
     }
 
     /// Canonical phone and privacy ids name the same destination, including groups.
@@ -20000,31 +20213,49 @@ mod tests {
     fn download_folders_use_canonical_chat_names() {
         let (mut worker, _events, _, _) = receipt_tests::worker();
         let root = tempfile::tempdir().unwrap();
-        worker.download_folder = Some(root.path().to_owned());
+        worker.download_destinations.downloads = Some(root.path().to_owned());
         let chat = "200@s.whatsapp.net";
         worker.archive.ensure_chat(chat, "Alice").unwrap();
         worker.learn_lid("9", "200");
-        let path = worker.download_dir(chat);
-        assert_eq!(path, worker.download_dir("9@lid"));
+        let path = worker.download_dir(chat, crate::settings::DownloadKind::Downloads);
+        assert_eq!(
+            path,
+            worker.download_dir("9@lid", crate::settings::DownloadKind::Downloads)
+        );
         assert_eq!(path.file_name().unwrap(), "Alice");
 
         let group = "100-200@g.us";
         worker.archive.ensure_chat(group, "Family").unwrap();
-        assert_eq!(worker.download_dir(group).file_name().unwrap(), "Family");
+        assert_eq!(
+            worker
+                .download_dir(group, crate::settings::DownloadKind::Downloads)
+                .file_name()
+                .unwrap(),
+            "Family"
+        );
 
         // Another chat with the same name gets its own folder beside it.
         let namesake = "300@s.whatsapp.net";
         worker.archive.ensure_chat(namesake, "Alice").unwrap();
         assert_eq!(
-            worker.download_dir(namesake).file_name().unwrap(),
+            worker
+                .download_dir(namesake, crate::settings::DownloadKind::Downloads)
+                .file_name()
+                .unwrap(),
             "Alice (2)"
         );
-        assert_eq!(worker.download_dir(chat), path);
+        assert_eq!(
+            worker.download_dir(chat, crate::settings::DownloadKind::Downloads),
+            path
+        );
 
         // An inaccessible nested chat folder also uses the ordinary cache.
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, b"blocked").unwrap();
-        assert_eq!(worker.download_dir(chat), worker.dirs.media_cache_dir());
+        assert_eq!(
+            worker.download_dir(chat, crate::settings::DownloadKind::Downloads),
+            worker.dirs.media_cache_dir()
+        );
     }
 
     /// The account's folder is its phone number, whichever form of our own
@@ -20033,17 +20264,23 @@ mod tests {
     fn the_account_download_folder_stays_put_across_identity_forms() {
         let (mut worker, _events, _, _) = receipt_tests::worker();
         let root = tempfile::tempdir().unwrap();
-        worker.download_folder = Some(root.path().to_owned());
+        worker.download_destinations.downloads = Some(root.path().to_owned());
         let chat = "200@s.whatsapp.net";
         worker.archive.ensure_chat(chat, "Alice").unwrap();
         worker.me_pn = Some("15550001111@s.whatsapp.net".into());
         worker.me_lid = None;
-        let first = worker.download_dir(chat);
+        let first = worker.download_dir(chat, crate::settings::DownloadKind::Downloads);
         assert_eq!(first, root.path().join("+15550001111").join("Alice"));
         worker.me_lid = Some("1001@lid".into());
-        assert_eq!(worker.download_dir(chat), first);
+        assert_eq!(
+            worker.download_dir(chat, crate::settings::DownloadKind::Downloads),
+            first
+        );
         worker.me_pn = Some("15550001111:3@s.whatsapp.net".into());
-        assert_eq!(worker.download_dir(chat), first);
+        assert_eq!(
+            worker.download_dir(chat, crate::settings::DownloadKind::Downloads),
+            first
+        );
     }
 
     /// Publication stays beside the destination, preserving names without a cache export.
@@ -20051,10 +20288,10 @@ mod tests {
     async fn organized_downloads_publish_once_without_overwriting() {
         let (mut worker, _events, _, _) = receipt_tests::worker();
         let root = tempfile::tempdir().unwrap();
-        worker.download_folder = Some(root.path().to_owned());
+        worker.download_destinations.downloads = Some(root.path().to_owned());
         let chat = "200@s.whatsapp.net";
         worker.archive.ensure_chat(chat, "Alice").unwrap();
-        let dir = worker.download_dir(chat);
+        let dir = worker.download_dir(chat, crate::settings::DownloadKind::Downloads);
         let path = named_media_path(&dir, "application/pdf", "report.pdf").unwrap();
         std::fs::write(&path, b"existing").unwrap();
         let (temporary, file) = temporary_attachment_file(&path).unwrap();
@@ -20083,7 +20320,7 @@ mod tests {
         let (mut worker, _events, _, _) = receipt_tests::worker();
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        worker.download_folder = Some(root.path().to_owned());
+        worker.download_destinations.downloads = Some(root.path().to_owned());
         let chat = "200@s.whatsapp.net";
         worker.archive.ensure_chat(chat, "Alice").unwrap();
         let folder =
@@ -20091,12 +20328,18 @@ mod tests {
                 .join("Alice");
         let account = folder.parent().unwrap();
         std::os::unix::fs::symlink(outside.path(), account).unwrap();
-        assert_eq!(worker.download_dir(chat), worker.dirs.media_cache_dir());
+        assert_eq!(
+            worker.download_dir(chat, crate::settings::DownloadKind::Downloads),
+            worker.dirs.media_cache_dir()
+        );
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         std::fs::remove_file(account).unwrap();
         std::fs::create_dir(account).unwrap();
         std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
-        assert_eq!(worker.download_dir(chat), worker.dirs.media_cache_dir());
+        assert_eq!(
+            worker.download_dir(chat, crate::settings::DownloadKind::Downloads),
+            worker.dirs.media_cache_dir()
+        );
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
@@ -20112,7 +20355,12 @@ mod tests {
         let partial = dir.join(".photo.0123456789abcdef.part");
         std::fs::write(&partial, b"old").unwrap();
         worker
-            .handle_command(Command::SetDownloadFolder(Some(root.path().to_owned())))
+            .handle_command(Command::SetDownloadDestinations(
+                crate::settings::DownloadDestinations {
+                    downloads: Some(root.path().to_owned()),
+                    ..Default::default()
+                },
+            ))
             .await;
         assert!(
             !partial.exists(),
@@ -20120,10 +20368,17 @@ mod tests {
         );
         std::fs::write(&partial, b"active").unwrap();
         worker
-            .handle_command(Command::SetDownloadFolder(None))
+            .handle_command(Command::SetDownloadDestinations(
+                crate::settings::DownloadDestinations::default(),
+            ))
             .await;
         worker
-            .handle_command(Command::SetDownloadFolder(Some(root.path().to_owned())))
+            .handle_command(Command::SetDownloadDestinations(
+                crate::settings::DownloadDestinations {
+                    downloads: Some(root.path().to_owned()),
+                    ..Default::default()
+                },
+            ))
             .await;
         assert_eq!(std::fs::read(&partial).unwrap(), b"active");
     }
@@ -22849,7 +23104,7 @@ mod receipt_tests {
             group_info_tries: HashMap::new(),
             group_info_retry: Vec::new(),
             presence_subscribed: HashSet::new(),
-            download_folder: None,
+            download_destinations: crate::settings::DownloadDestinations::default(),
             cleaned_download_folders: HashSet::new(),
             keep_chats_archived: true,
             phone_unarchive_chats: None,

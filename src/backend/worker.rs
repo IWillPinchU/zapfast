@@ -8949,13 +8949,7 @@ impl Worker {
                                 crate::i18n::gettext(locale, "Saved to {path}")
                                     .replace("{path}", &target.display().to_string()),
                             )),
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    std::io::ErrorKind::PermissionDenied
-                                        | std::io::ErrorKind::ReadOnlyFilesystem
-                                ) =>
-                            {
+                            Err(error) if should_fallback_to_save_dialog(error.kind()) => {
                                 save_attachment_via_dialog(&source, &name, locale)
                             }
                             Err(error) => Some(Event::Error(
@@ -14195,11 +14189,18 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
     let stem = if stem.is_empty() {
         "attachment".to_owned()
     } else {
-        let device = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
-        let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ((device.starts_with("COM") || device.starts_with("LPT"))
-                && device.chars().count() == 4
-                && matches!(device.chars().nth(3), Some('0'..='9' | '¹' | '²' | '³')));
+        let device = stem
+            .split('.')
+            .next()
+            .unwrap_or(stem)
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            device.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+        ) || ((device.starts_with("COM") || device.starts_with("LPT"))
+            && device.chars().count() == 4
+            && matches!(device.chars().nth(3), Some('0'..='9' | '¹' | '²' | '³')));
         if reserved {
             format!("_{stem}")
         } else {
@@ -14219,6 +14220,17 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
         &extension,
         output.into_temp_path(),
         |temp, target| temp.persist_noclobber(target),
+    )
+}
+
+/// Whether a direct-save failure should open the destination dialog instead
+/// of showing a hard error.
+fn should_fallback_to_save_dialog(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::ReadOnlyFilesystem
+            | std::io::ErrorKind::Unsupported
     )
 }
 
@@ -17168,6 +17180,19 @@ mod tests {
         let device = save_attachment_directly(&source, root.path(), "CON.txt").unwrap();
         assert_eq!(device.file_name().unwrap(), "_CON.txt");
 
+        let device_space =
+            save_attachment_directly(&source, root.path(), "CON .draft.txt").unwrap();
+        assert_eq!(device_space.file_name().unwrap(), "_CON .draft.txt");
+
+        let conin = save_attachment_directly(&source, root.path(), "CONIN$.txt").unwrap();
+        assert_eq!(conin.file_name().unwrap(), "_CONIN$.txt");
+
+        let conout = save_attachment_directly(&source, root.path(), "CONOUT$.txt").unwrap();
+        assert_eq!(conout.file_name().unwrap(), "_CONOUT$.txt");
+
+        let clock = save_attachment_directly(&source, root.path(), "CLOCK$.txt").unwrap();
+        assert_eq!(clock.file_name().unwrap(), "_CLOCK$.txt");
+
         let com_sup = save_attachment_directly(&source, root.path(), "COM¹.txt").unwrap();
         assert_eq!(com_sup.file_name().unwrap(), "_COM¹.txt");
 
@@ -17212,6 +17237,18 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries_after, vec!["doc.pdf"]);
+    }
+
+    #[test]
+    fn direct_save_falls_back_to_dialog_on_expected_errors() {
+        use std::io::ErrorKind;
+        assert!(should_fallback_to_save_dialog(ErrorKind::PermissionDenied));
+        assert!(should_fallback_to_save_dialog(
+            ErrorKind::ReadOnlyFilesystem
+        ));
+        assert!(should_fallback_to_save_dialog(ErrorKind::Unsupported));
+        assert!(!should_fallback_to_save_dialog(ErrorKind::NotFound));
+        assert!(!should_fallback_to_save_dialog(ErrorKind::StorageFull));
     }
 
     #[test]

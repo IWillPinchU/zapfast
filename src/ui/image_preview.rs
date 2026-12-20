@@ -2014,6 +2014,7 @@ mod tests {
             "m1".into(),
         );
         let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
         ctx.enable_accesskit();
         let mut save_rect: Option<Rect> = None;
         let mut actions = Vec::new();

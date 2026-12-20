@@ -1877,11 +1877,7 @@ fn floating_contents(ui: &mut egui::Ui, app: &mut App) {
             close_sense,
         );
         close_res.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                controls_interactive,
-                close_tip.as_ref(),
-            )
+            egui::WidgetInfo::labeled(egui::Role::Button, controls_interactive, close_tip.as_ref())
         });
         if controls_interactive {
             close_res = close_res
@@ -3703,9 +3699,10 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| window(&mut app, ui.ctx()));
         out.textures_delta.clear();
         let tree = out.platform_output.accesskit_update.unwrap();
-        let close = tree.nodes.iter().find_map(|(_, node)| {
-            (node.label() == Some("Close")).then_some(node)
-        });
+        let close = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| (node.label() == Some("Close")).then_some(node));
         let close = close.expect("floating Close control must expose accessible name");
         assert_eq!(close.role(), egui::accesskit::Role::Button);
     }

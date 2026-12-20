@@ -3002,22 +3002,12 @@ fn estimated_height(message: &Message, width: f32, new_day: bool, notices: usize
         Content::Document {
             file_name, caption, ..
         } => {
-            // A long name takes a second line before it is cut; the bottom
-            // action bar adds 38pt, and an optional preview banner adds 100pt.
+            // A long name takes a second line before it is cut.
             let per_row = (attachment_name_width(bubble) / 7.5).max(1.0);
             let name_rows = (file_name.chars().count() as f32 / per_row)
                 .ceil()
                 .clamp(1.0, ATTACHMENT_NAME_ROWS as f32);
-            let preview = if message
-                .thumbnail
-                .as_deref()
-                .is_some_and(|bytes| !bytes.is_empty())
-            {
-                DOCUMENT_PREVIEW_HEIGHT
-            } else {
-                0.0
-            };
-            70.0 + DOCUMENT_BAR_HEIGHT + preview + (name_rows - 1.0) * 19.0 + caption_rows(caption)
+            70.0 + DOCUMENT_BAR_HEIGHT + (name_rows - 1.0) * 19.0 + caption_rows(caption)
         }
         Content::Sticker { .. } => 140.0,
         Content::Audio { .. } => 60.0,
@@ -12263,19 +12253,6 @@ fn attachment_name_width(card: f32) -> f32 {
 }
 
 const DOCUMENT_BAR_HEIGHT: f32 = 38.0;
-const DOCUMENT_PREVIEW_HEIGHT: f32 = 100.0;
-
-/// Returns UVs that cover `area` without distorting `image`, anchoring tall
-/// document previews to the top so page 1's header stays visible.
-fn document_cover_uv(image: Vec2, area: Vec2) -> Rect {
-    let mut uv = wallpaper::cover_uv(image, area);
-    if uv.min.y > 0.0 {
-        let height = uv.height();
-        uv.min.y = 0.0;
-        uv.max.y = height;
-    }
-    uv
-}
 
 /// Extracts the uppercase file extension (e.g. `PDF`, `DOCX`, `MSI`) for the
 /// document card badge and metadata line.
@@ -12366,9 +12343,8 @@ fn document_bar_button(
     response
 }
 
-/// Draws a WhatsApp-style document card with an optional preview thumbnail,
-/// extension badge, metadata line, and a bottom action bar (`Download`,
-/// `Open` | `Save as…`, or `Save as…` only for non-openable files).
+/// Draws a document card with an extension badge, metadata line, and action bar
+/// (`Download`, `Open` | `Save as…`, or `Save as…` only for non-openable files).
 #[allow(clippy::too_many_arguments)]
 fn document_card(
     ui: &mut egui::Ui,
@@ -12408,10 +12384,6 @@ fn document_card(
     let cut = name.galley.elided;
     let rows = name.galley.rows.len().max(1) as f32;
     let taller = name.size().y * (rows - 1.0) / rows;
-    let preview_bytes = message
-        .thumbnail
-        .as_deref()
-        .filter(|bytes| !bytes.is_empty());
 
     let mut body_rect = Rect::NOTHING;
     let mut manual_download = false;
@@ -12424,29 +12396,6 @@ fn document_card(
             ui.spacing_mut().item_spacing.y = 0.0;
 
             let upper_start = ui.cursor().min;
-            if let Some(bytes) = preview_bytes {
-                let (thumb_rect, _) = ui
-                    .allocate_exact_size(vec2(card_width, DOCUMENT_PREVIEW_HEIGHT), Sense::hover());
-                if ui.is_rect_visible(thumb_rect) {
-                    let uri = thumbnail_uri(ui.ctx(), &message.chat, &message.id, bytes);
-                    let image = egui::Image::new(uri);
-                    if let Ok(egui::load::TexturePoll::Ready { texture }) =
-                        image.load_for_size(ui.ctx(), thumb_rect.size())
-                    {
-                        image
-                            .uv(document_cover_uv(texture.size, thumb_rect.size()))
-                            .fit_to_exact_size(thumb_rect.size())
-                            .corner_radius(CornerRadius {
-                                nw: 8,
-                                ne: 8,
-                                sw: 0,
-                                se: 0,
-                            })
-                            .paint_at(ui, thumb_rect);
-                    }
-                }
-            }
-
             Frame::new()
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
@@ -15259,6 +15208,9 @@ END:VCARD"
         let height = |name: &str| estimated_height(&document(name), 900.0, false, 0);
         let short = height("Notes.pdf");
         assert_eq!(short, 40.0 + 70.0 + DOCUMENT_BAR_HEIGHT);
+        let mut with_thumbnail = document("Notes.pdf");
+        with_thumbnail.thumbnail = Some(vec![0xff, 0xd8]);
+        assert_eq!(estimated_height(&with_thumbnail, 900.0, false, 0), short);
         let start = "Winter 2027 price list, World of Toys ";
         let long = height(&start.repeat(2));
         assert_eq!(long, short + 19.0);
@@ -15276,10 +15228,11 @@ END:VCARD"
         std::fs::write(&pdf, b"pdf").unwrap();
         std::fs::write(&msi, b"msi").unwrap();
 
-        let render = |path: Option<PathBuf>, file_name: &str| {
+        let render = |path: Option<PathBuf>, file_name: &str, thumbnail: Option<Vec<u8>>| {
             let mut labels = Vec::new();
+            let mut height = 0.0;
             with_still_view(|view| {
-                let msg = message(Content::Document {
+                let mut msg = message(Content::Document {
                     media: Media {
                         mime: "application/octet-stream".into(),
                         size: 1234,
@@ -15290,6 +15243,7 @@ END:VCARD"
                     caption: None,
                     pages: None,
                 });
+                msg.thumbnail = thumbnail;
                 let mut actions = Vec::new();
                 let mut out = ctx.run_ui(
                     egui::RawInput {
@@ -15304,16 +15258,19 @@ END:VCARD"
                             ..
                         } = &msg.content
                         {
-                            document_card(
-                                ui,
-                                view,
-                                &msg,
-                                media,
-                                file_name,
-                                *pages,
-                                280.0,
-                                &mut actions,
-                            );
+                            let card = ui.scope(|ui| {
+                                document_card(
+                                    ui,
+                                    view,
+                                    &msg,
+                                    media,
+                                    file_name,
+                                    *pages,
+                                    280.0,
+                                    &mut actions,
+                                );
+                            });
+                            height = card.response.rect.height();
                         }
                     },
                 );
@@ -15327,36 +15284,29 @@ END:VCARD"
                     .filter_map(|(_, node)| node.label().map(str::to_owned))
                     .collect();
             });
-            labels
+            labels.sort_unstable();
+            (height, labels)
         };
 
-        let pending = render(None, "report.pdf");
+        let (_, pending) = render(None, "report.pdf", None);
         assert!(pending.contains(&"Download".to_owned()), "got {pending:?}");
         assert!(!pending.contains(&"Open".to_owned()), "got {pending:?}");
 
-        let openable = render(Some(pdf), "report.pdf");
+        let (height, openable) = render(Some(pdf.clone()), "report.pdf", None);
         assert!(openable.contains(&"Open".to_owned()), "got {openable:?}");
         assert!(
             openable.contains(&"Save as…".to_owned()),
             "got {openable:?}"
         );
 
-        let blocked = render(Some(msi), "installer.msi");
+        assert_eq!(
+            render(Some(pdf), "report.pdf", Some(vec![0xff, 0xd8])),
+            (height, openable)
+        );
+
+        let (_, blocked) = render(Some(msi), "installer.msi", None);
         assert!(!blocked.contains(&"Open".to_owned()), "got {blocked:?}");
         assert!(blocked.contains(&"Save as…".to_owned()), "got {blocked:?}");
-    }
-
-    #[test]
-    fn document_cover_uv_preserves_aspect_ratio_from_top_for_tall_pages() {
-        let uv = document_cover_uv(vec2(600.0, 800.0), vec2(300.0, 100.0));
-        assert_eq!(uv.min, pos2(0.0, 0.0));
-        assert!((uv.max.x - 1.0).abs() < 1e-6);
-        assert!((uv.max.y - 0.25).abs() < 1e-6);
-
-        let wide = document_cover_uv(vec2(800.0, 200.0), vec2(200.0, 100.0));
-        assert!((wide.min.y - 0.0).abs() < 1e-6);
-        assert!((wide.max.y - 1.0).abs() < 1e-6);
-        assert!((wide.width() - 0.5).abs() < 1e-6);
     }
 
     #[test]

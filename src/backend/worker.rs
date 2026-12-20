@@ -8934,6 +8934,36 @@ impl Worker {
                     }
                 });
             }
+            Command::SaveAttachment { source, name } => {
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                let locale = self.locale;
+
+                tokio::task::spawn_blocking(move || {
+                    let Some(downloads) = directories::UserDirs::new()
+                        .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+                    else {
+                        let _ = events.send(Event::Error(
+                            crate::i18n::gettext(locale, "Could not find the Downloads folder.")
+                                .into_owned(),
+                        ));
+                        waker.wake();
+                        return;
+                    };
+                    let event = match save_attachment_directly(&source, &downloads, &name) {
+                        Ok(target) => Event::Info(
+                            crate::i18n::gettext(locale, "Saved to {path}")
+                                .replace("{path}", &target.display().to_string()),
+                        ),
+                        Err(error) => Event::Error(
+                            crate::i18n::gettext(locale, "Could not save the attachment: {error}")
+                                .replace("{error}", &error.to_string()),
+                        ),
+                    };
+                    let _ = events.send(event);
+                    waker.wake();
+                });
+            }
             Command::SaveAttachmentAs { source, name } => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -14117,20 +14147,58 @@ fn is_same_file(source: &Path, target: &Path) -> bool {
 /// us. Checking existence before fs::copy could still overwrite a user's file.
 fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
     use std::io::ErrorKind;
-    let name = Path::new(name)
-        .file_name()
-        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Invalid attachment name"))?;
-    let path = Path::new(name);
-    let stem = path.file_stem().unwrap_or(name).to_string_lossy();
-    let extension = path
-        .extension()
-        .map(|value| format!(".{}", value.to_string_lossy()))
-        .unwrap_or_default();
+    let raw = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = crate::safety::plain_file_name(raw)
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || crate::safety::disguises(c)
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ']);
+    let (mut stem, extension) = match trimmed.rsplit_once('.') {
+        Some((stem, ext)) if !stem.trim_matches(['.', ' ']).is_empty() => {
+            let safe_ext = if !ext.is_empty()
+                && ext.len() <= 16
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                format!(".{ext}")
+            } else {
+                String::new()
+            };
+            (stem.to_owned(), safe_ext)
+        }
+        _ => (trimmed.to_owned(), String::new()),
+    };
+    cut_to_bytes(&mut stem, MAX_STEM_BYTES);
+    let stem = stem
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', ' ']);
+    let stem = if stem.is_empty() {
+        "attachment".to_owned()
+    } else {
+        let device = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
+        let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((device.starts_with("COM") || device.starts_with("LPT"))
+                && device.len() == 4
+                && device[3..].chars().all(|c| c.is_ascii_digit()));
+        if reserved {
+            format!("_{stem}")
+        } else {
+            stem.to_owned()
+        }
+    };
     let mut input = std::fs::File::open(source)?;
     let mut number = 1usize;
     loop {
         let target = if number == 1 {
-            folder.join(name)
+            folder.join(format!("{stem}{extension}"))
         } else {
             folder.join(format!("{stem} ({number}){extension}"))
         };
@@ -14151,6 +14219,12 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Ensures `folder` exists, then saves a uniquely named copy of `source` into it.
+fn save_attachment_directly(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    save_album_copy(source, folder, name)
 }
 
 /// Converts optional protocol dimensions and file size into local attachment metadata.
@@ -17004,6 +17078,53 @@ mod tests {
         );
         assert_eq!(std::fs::read(first).unwrap(), b"synthetic picture");
         assert_eq!(std::fs::read(second).unwrap(), b"synthetic picture");
+    }
+
+    #[test]
+    fn save_attachment_directly_creates_folder_and_avoids_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.pdf");
+        std::fs::write(&source, b"first").unwrap();
+        let folder = root.path().join("Downloads").join("nested");
+        let saved1 = save_attachment_directly(&source, &folder, "report.pdf").unwrap();
+        let saved2 = save_attachment_directly(&source, &folder, "report.pdf").unwrap();
+        assert_eq!(saved1.file_name().unwrap(), "report.pdf");
+        assert_eq!(saved2.file_name().unwrap(), "report (2).pdf");
+        assert_eq!(std::fs::read(&saved1).unwrap(), b"first");
+        assert_eq!(std::fs::read(&saved2).unwrap(), b"first");
+    }
+
+    #[test]
+    fn save_attachment_directly_truncates_overlong_document_names() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.pdf");
+        std::fs::write(&source, b"payload").unwrap();
+        let long_name = format!("{}.pdf", "a".repeat(260));
+        let saved = save_attachment_directly(&source, root.path(), &long_name).unwrap();
+        let file_name = saved.file_name().unwrap().to_string_lossy();
+        assert!(file_name.ends_with(".pdf"));
+        assert!(
+            file_name.len() <= MAX_STEM_BYTES + 4,
+            "unexpectedly long filename: {} bytes",
+            file_name.len()
+        );
+    }
+
+    #[test]
+    fn save_attachment_directly_sanitizes_unsafe_names() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.bin");
+        std::fs::write(&source, b"data").unwrap();
+        let traversal =
+            save_attachment_directly(&source, root.path(), r"..\..\evil:name?.pdf").unwrap();
+        assert_eq!(traversal.parent().unwrap(), root.path());
+        assert_eq!(traversal.file_name().unwrap(), "evil_name_.pdf");
+
+        let device = save_attachment_directly(&source, root.path(), "CON.txt").unwrap();
+        assert_eq!(device.file_name().unwrap(), "_CON.txt");
+
+        let empty = save_attachment_directly(&source, root.path(), "...").unwrap();
+        assert_eq!(empty.file_name().unwrap(), "attachment");
     }
 
     /// Saving an attachment into its own folder under its own name keeps its bytes.

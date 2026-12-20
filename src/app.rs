@@ -9029,6 +9029,10 @@ impl App {
                 }
             }
             Action::CancelChatExport => self.backend.send(Command::CancelChatExport),
+            Action::SaveAttachment { path, name } => {
+                self.backend
+                    .send(Command::SaveAttachment { source: path, name });
+            }
             Action::SaveAttachmentAs { path, name } => {
                 self.backend
                     .send(Command::SaveAttachmentAs { source: path, name });

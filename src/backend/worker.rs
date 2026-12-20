@@ -17287,6 +17287,7 @@ mod tests {
     fn save_attachment_directly_preserves_all_files_under_concurrent_saves() {
         let root = tempfile::tempdir().unwrap();
         let dest = root.path().join("Downloads");
+        std::fs::create_dir_all(&dest).unwrap();
         let sources: Vec<_> = (0..4)
             .map(|i| {
                 let p = root.path().join(format!("src-{i}.pdf"));
@@ -17294,12 +17295,17 @@ mod tests {
                 p
             })
             .collect();
+        let barrier = std::sync::Barrier::new(sources.len());
         let saved: Vec<PathBuf> = std::thread::scope(|s| {
             let handles: Vec<_> = sources
                 .iter()
                 .map(|src| {
                     let dest = &dest;
-                    s.spawn(move || save_attachment_directly(src, dest, "race.pdf").unwrap())
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        barrier.wait();
+                        save_attachment_directly(src, dest, "race.pdf").unwrap()
+                    })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -17315,6 +17321,165 @@ mod tests {
             contents,
             vec!["payload-0", "payload-1", "payload-2", "payload-3"]
         );
+        let part_files = std::fs::read_dir(&dest)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".part")
+            })
+            .count();
+        assert_eq!(part_files, 0);
+    }
+
+    /// Exercises `tempfile::TempPath::persist_noclobber`'s real Unix
+    /// `hard_link` fallback on Linux by installing a seccomp BPF filter in a
+    /// dedicated child process that forces `SYS_renameat2` to return `ENOSYS`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn persist_noclobber_hard_link_fallback_handles_collision() {
+        const ENV: &str = "ZAPFAST_TEST_FORCE_RENAMEAT2_ENOSYS";
+        const TEST_NAME: &str =
+            "backend::worker::tests::persist_noclobber_hard_link_fallback_handles_collision";
+        if std::env::var_os(ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--test-threads=1")
+                .env(ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "seccomp child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            assert!(
+                stdout.contains("1 passed; 0 failed"),
+                "expected exact child test to run and pass:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        // Install a minimal BPF seccomp filter returning ENOSYS for SYS_renameat2
+        // so `rustix::fs::renameat_with(..., NOREPLACE)` triggers tempfile's
+        // `hard_link` fallback. `rustix` uses raw syscalls on Linux, so
+        // seccomp (not LD_PRELOAD) is required to intercept it.
+        const PR_SET_SECCOMP: libc::c_int = 22;
+        const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+        let mut filter = [
+            // BPF_LD | BPF_W | BPF_ABS: load seccomp_data.nr (offset 0)
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            // BPF_JMP | BPF_JEQ | BPF_K: if nr == SYS_renameat2, next, else allow
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_renameat2 as u32,
+            },
+            // BPF_RET | BPF_K: SECCOMP_RET_ERRNO | ENOSYS
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: 0x0005_0000 | (libc::ENOSYS as u32 & 0x0000_ffff),
+            },
+            // BPF_RET | BPF_K: SECCOMP_RET_ALLOW
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: 0x7fff_0000,
+            },
+        ];
+        let prog = libc::sock_fprog {
+            len: filter.len() as libc::c_ushort,
+            filter: filter.as_mut_ptr(),
+        };
+        assert_eq!(
+            unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+            0,
+            "PR_SET_NO_NEW_PRIVS failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            unsafe {
+                libc::prctl(
+                    PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                    &prog as *const libc::sock_fprog,
+                )
+            },
+            0,
+            "PR_SET_SECCOMP failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // Confirm SYS_renameat2 truly returns ENOSYS before exercising tempfile.
+        let probe = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                c"/nonexistent-zapfast-src".as_ptr(),
+                libc::AT_FDCWD,
+                c"/nonexistent-zapfast-dst".as_ptr(),
+                1u32,
+            )
+        };
+        assert_eq!(probe, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOSYS)
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Downloads");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        // 1. Existing destination collides on the hard_link fallback.
+        let source = root.path().join("src.pdf");
+        std::fs::write(&source, b"our-bytes").unwrap();
+        std::fs::write(dest.join("doc.pdf"), b"existing").unwrap();
+        let saved = save_attachment_directly(&source, &dest, "doc.pdf").unwrap();
+        assert_eq!(saved.file_name().unwrap(), "doc (2).pdf");
+        assert_eq!(std::fs::read(dest.join("doc.pdf")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"our-bytes");
+
+        // 2. Destination created right before publish collides on the hard_link fallback.
+        let mut staged = tempfile::Builder::new()
+            .prefix(".zapfast-save.")
+            .suffix(".part")
+            .tempfile_in(&dest)
+            .unwrap();
+        std::io::Write::write_all(staged.as_file_mut(), b"our-race").unwrap();
+        let mut first = true;
+        let raced = publish_unique_with(
+            &dest,
+            "race",
+            ".pdf",
+            staged.into_temp_path(),
+            |temp, target| {
+                if first {
+                    first = false;
+                    std::fs::write(target, b"competing").unwrap();
+                }
+                temp.persist_noclobber(target)
+            },
+        )
+        .unwrap();
+        assert_eq!(raced.file_name().unwrap(), "race (2).pdf");
+        assert_eq!(std::fs::read(dest.join("race.pdf")).unwrap(), b"competing");
+        assert_eq!(std::fs::read(&raced).unwrap(), b"our-race");
+
         let part_files = std::fs::read_dir(&dest)
             .unwrap()
             .filter(|e| {

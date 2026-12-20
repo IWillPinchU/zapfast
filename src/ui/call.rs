@@ -445,7 +445,7 @@ fn add_people_panel(
         .shrink2(vec2(14.0, 12.0))
         .with_min_y(rect.top() + top_inset + 12.0);
     let limit = app.call_invite_limit();
-    let selected_count = app.call_add_people_selected.len();
+    let new_selected = app.selected_new_invite_count();
     let (frequent, all) = app.call_invite_candidates(&app.call_add_people_search.clone());
     let selected = app.call_add_people_selected.clone();
 
@@ -465,7 +465,7 @@ fn add_people_panel(
                 ui.add_space(6.0);
                 theme::text(
                     ui,
-                    format!("{selected_count}/{limit}"),
+                    format!("{new_selected}/{limit}"),
                     theme::medium(12.5),
                     palette.secondary,
                 );
@@ -525,13 +525,13 @@ fn add_people_panel(
                         );
                         ui.add_space(4.0);
                         for candidate in &frequent {
-                            add_people_row(
-                                ui,
-                                app,
-                                palette,
-                                candidate,
-                                selected.contains(&candidate.id),
-                            );
+                            let picked = selected.contains(&candidate.id);
+                            let enabled = picked
+                                || app.is_disconnected_roster_member(&candidate.id)
+                                || new_selected < limit;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                add_people_row(ui, app, palette, candidate, picked);
+                            });
                         }
                         ui.add_space(8.0);
                     }
@@ -544,13 +544,13 @@ fn add_people_panel(
                         );
                         ui.add_space(4.0);
                         for candidate in &all {
-                            add_people_row(
-                                ui,
-                                app,
-                                palette,
-                                candidate,
-                                selected.contains(&candidate.id),
-                            );
+                            let picked = selected.contains(&candidate.id);
+                            let enabled = picked
+                                || app.is_disconnected_roster_member(&candidate.id)
+                                || new_selected < limit;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                add_people_row(ui, app, palette, candidate, picked);
+                            });
                         }
                     }
                 });

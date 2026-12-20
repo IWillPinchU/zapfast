@@ -118,18 +118,57 @@ impl App {
         self.call_add_people_selected.clear();
     }
 
-    /// How many additional people can be invited into the current call.
+    /// How many additional *new* people (not already listed on the call's
+    /// roster) can be invited into the current call. Disconnected roster
+    /// entries still occupy slots toward `MAX_CALL_PARTICIPANTS`, while
+    /// re-ringing them does not consume a new slot.
     pub fn call_invite_limit(&self) -> usize {
         let current = self.call.as_ref().map_or(0, |call| {
-            call.group.as_ref().map_or(1, |group| {
+            call.group
+                .as_ref()
+                .map_or(1, |group| group.participants.len())
+        });
+        crate::calls::MAX_CALL_PARTICIPANTS.saturating_sub(1 + current)
+    }
+
+    /// Whether `id` is already present in the active group call's roster as a
+    /// disconnected entry (re-ringing them does not consume a new roster slot).
+    pub fn is_disconnected_roster_member(&self, id: &str) -> bool {
+        self.call
+            .as_ref()
+            .and_then(|call| call.group.as_ref())
+            .is_some_and(|group| {
                 group
                     .participants
                     .iter()
-                    .filter(|person| person.joined)
-                    .count()
+                    .any(|person| person.id == id && !person.joined)
             })
+    }
+
+    /// How many currently selected invite candidates are *new* contacts (not
+    /// disconnected roster entries being re-rung).
+    pub fn selected_new_invite_count(&self) -> usize {
+        self.call_add_people_selected
+            .iter()
+            .filter(|id| !self.is_disconnected_roster_member(id))
+            .count()
+    }
+
+    /// Retains all selected disconnected roster members (re-rings do not take
+    /// new slots) and keeps at most `self.call_invite_limit()` new contacts.
+    fn cap_selected_invites(&self, ids: &mut Vec<String>) {
+        let limit = self.call_invite_limit();
+        let mut new_kept = 0usize;
+        ids.retain(|id| {
+            if self.is_disconnected_roster_member(id) {
+                true
+            } else if new_kept < limit {
+                new_kept += 1;
+                true
+            } else {
+                false
+            }
         });
-        crate::calls::MAX_CALL_PARTICIPANTS.saturating_sub(1 + current)
     }
 
     /// Contacts eligible to be invited into the active call, split into
@@ -157,6 +196,12 @@ impl App {
         }
         let needle = crate::util::search_key(needle.trim());
         self.with_call_account(|app| {
+            let locked: std::collections::HashSet<&str> = app
+                .chats
+                .iter()
+                .filter(|chat| chat.locked)
+                .map(|chat| chat.id.as_str())
+                .collect();
             let mut candidates: std::collections::HashMap<
                 String,
                 (CallInviteCandidate, Option<i64>),
@@ -166,7 +211,7 @@ impl App {
                     && app.me.as_deref() != Some(id)
                     && !excluded.contains(id)
                     && !app.blocklist.contains(id)
-                    && !app.chat(id).is_some_and(|chat| chat.locked)
+                    && !locked.contains(id)
             };
             for id in app.contacts.keys() {
                 if !eligible(id) {
@@ -629,8 +674,9 @@ impl App {
                 .collect();
             self.call_add_people_selected
                 .retain(|id| !joined.contains(id.as_str()));
-            let limit = self.call_invite_limit();
-            self.call_add_people_selected.truncate(limit);
+            let mut selected = std::mem::take(&mut self.call_add_people_selected);
+            self.cap_selected_invites(&mut selected);
+            self.call_add_people_selected = selected;
         }
         if finished {
             if !was_live && self.call_surface_until.is_none() {
@@ -1081,7 +1127,9 @@ impl App {
                     .position(|selected| selected == &id)
                 {
                     self.call_add_people_selected.remove(pos);
-                } else if self.call_add_people_selected.len() < self.call_invite_limit() {
+                } else if self.is_disconnected_roster_member(&id)
+                    || self.selected_new_invite_count() < self.call_invite_limit()
+                {
                     self.call_add_people_selected.push(id);
                 }
             }
@@ -1094,10 +1142,15 @@ impl App {
                         .is_some_and(|call| call.phase.is_connected());
                 if allowed {
                     self.with_call_account(|app| {
-                        chats.retain(|id| !app.chat(id).is_some_and(|chat| chat.locked));
+                        let locked: std::collections::HashSet<&str> = app
+                            .chats
+                            .iter()
+                            .filter(|chat| chat.locked)
+                            .map(|chat| chat.id.as_str())
+                            .collect();
+                        chats.retain(|id| !locked.contains(id.as_str()));
                     });
-                    let limit = self.call_invite_limit();
-                    chats.truncate(limit);
+                    self.cap_selected_invites(&mut chats);
                     if !chats.is_empty() {
                         self.send_call_command(Command::InviteToCall { chats });
                     }
@@ -2738,6 +2791,68 @@ mod tests {
             cmd,
             Command::InviteToCall { chats }
                 if chats == &vec!["15550000003@s.whatsapp.net".to_owned()]
+        )));
+    }
+
+    #[test]
+    fn disconnected_roster_entries_count_against_new_invite_limit_but_can_re_ring() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(dir.path());
+        let ctx = egui::Context::default();
+        let mut participants: Vec<crate::calls::Participant> = (1..=30)
+            .map(|i| crate::calls::Participant {
+                id: format!("1555000{i:04}@s.whatsapp.net"),
+                joined: i == 1,
+                video: false,
+            })
+            .collect();
+        let disconnected_id = "15550000002@s.whatsapp.net".to_owned();
+        let mut call = CallUpdate::placing(14, "120363000000000001@g.us".into(), false);
+        call.phase = CallPhase::Active;
+        call.group = Some(crate::calls::GroupCall {
+            participants: participants.clone(),
+            ..crate::calls::GroupCall::default()
+        });
+        app.handle_call_update(call.clone());
+        // 1 self + 1 joined + 29 disconnected = 31 entries -> 1 new slot left.
+        assert_eq!(app.call_invite_limit(), 1);
+
+        // One more disconnected entry fills the 32-entry roster -> 0 new slots.
+        participants.push(crate::calls::Participant {
+            id: "15550000031@s.whatsapp.net".into(),
+            joined: false,
+            video: false,
+        });
+        call.group.as_mut().unwrap().participants = participants;
+        app.handle_call_update(call);
+        assert_eq!(app.call_invite_limit(), 0);
+
+        app.apply(Action::ToggleCallAddPeople, &ctx);
+        // New contact cannot be selected when roster is full.
+        app.apply(
+            Action::ToggleCallInviteCandidate("15550009999@s.whatsapp.net".into()),
+            &ctx,
+        );
+        assert!(app.call_add_people_selected.is_empty());
+
+        // Disconnected roster entry can still be selected for re-ringing.
+        app.apply(
+            Action::ToggleCallInviteCandidate(disconnected_id.clone()),
+            &ctx,
+        );
+        assert_eq!(app.call_add_people_selected, vec![disconnected_id.clone()]);
+        assert_eq!(app.selected_new_invite_count(), 0);
+
+        app.apply(
+            Action::InviteToCall(vec![
+                "15550009999@s.whatsapp.net".into(),
+                disconnected_id.clone(),
+            ]),
+            &ctx,
+        );
+        assert!(sent(&mut commands).iter().any(|cmd| matches!(
+            cmd,
+            Command::InviteToCall { chats } if chats == &vec![disconnected_id.clone()]
         )));
     }
 }

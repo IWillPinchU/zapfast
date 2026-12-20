@@ -14176,6 +14176,44 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
         }
     };
     let mut input = std::fs::File::open(source)?;
+    let (staging, mut output) = {
+        let mut created = None;
+        let mut last_error = None;
+        for _ in 0..8 {
+            let candidate =
+                folder.join(format!(".zapfast-save.{:016x}.part", rand::random::<u64>()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(last_error.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "Could not create a unique staging file",
+                    )
+                }));
+            }
+        }
+    };
+    let _staged = Staged(staging.clone());
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    drop(output);
+
     let mut number = 1usize;
     loop {
         let target = if number == 1 {
@@ -14183,20 +14221,17 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
         } else {
             folder.join(format!("{stem} ({number}){extension}"))
         };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-        {
-            Ok(mut output) => {
-                if let Err(error) = std::io::copy(&mut input, &mut output) {
-                    drop(output);
-                    let _ = std::fs::remove_file(&target);
-                    return Err(error);
-                }
-                return Ok(target);
-            }
+        match std::fs::hard_link(&staging, &target) {
+            Ok(()) => return Ok(target),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                if target.exists() {
+                    number += 1;
+                } else {
+                    std::fs::rename(&staging, &target)?;
+                    return Ok(target);
+                }
+            }
             Err(error) => return Err(error),
         }
     }
@@ -17168,6 +17203,30 @@ mod tests {
 
         let custom = save_attachment_directly(&source, root.path(), "data.my_format").unwrap();
         assert_eq!(custom.file_name().unwrap(), "data.my_format");
+    }
+
+    #[test]
+    fn save_attachment_directly_leaves_no_staging_files_on_success_or_error() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Downloads");
+        let source = root.path().join("source.pdf");
+        std::fs::write(&source, b"complete").unwrap();
+
+        let saved = save_attachment_directly(&source, &dest, "doc.pdf").unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"complete");
+        let entries: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["doc.pdf"]);
+
+        let missing = root.path().join("missing.pdf");
+        assert!(save_attachment_directly(&missing, &dest, "never.pdf").is_err());
+        let entries_after: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_after, vec!["doc.pdf"]);
     }
 
     /// Saving an attachment into its own folder under its own name keeps its bytes.

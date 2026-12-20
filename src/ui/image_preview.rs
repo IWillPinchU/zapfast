@@ -788,6 +788,20 @@ fn still(
                     {
                         app.actions.push(Action::OpenFile(path.clone()));
                     }
+                    if ui
+                        .button(crate::i18n::gettext(app.locale, "Save as…"))
+                        .clicked()
+                    {
+                        let name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("attachment")
+                            .to_owned();
+                        app.actions.push(Action::SaveAttachmentAs {
+                            path: path.clone(),
+                            name,
+                        });
+                    }
                 },
             );
             None

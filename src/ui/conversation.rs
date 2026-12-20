@@ -12402,6 +12402,7 @@ fn document_card(
         .filter(|bytes| !bytes.is_empty());
 
     let mut body_rect = Rect::NOTHING;
+    let mut manual_download = false;
     let outer = Frame::new()
         .fill(palette.window.gamma_multiply(0.35))
         .corner_radius(CornerRadius::same(8))
@@ -12567,6 +12568,7 @@ fn document_card(
                     )
                     .clicked()
                     {
+                        manual_download = true;
                         actions.push(Action::Download {
                             manual: true,
                             card: None,
@@ -12579,7 +12581,8 @@ fn document_card(
         })
         .response;
 
-    let auto = ui.is_rect_visible(outer.rect)
+    let auto = !manual_download
+        && ui.is_rect_visible(outer.rect)
         && media.path.is_none()
         && matches!(media.state, MediaState::Idle)
         && auto_download_allowed(media, false, view.auto_download);
@@ -12609,7 +12612,7 @@ fn document_card(
     } else {
         response
     };
-    if response.clicked() && !auto {
+    if response.clicked() && !auto && !manual_download {
         match &media.path {
             Some(path) if crate::safety::can_open_attachment(path) => {
                 actions.push(Action::OpenFile(path.clone()));

@@ -14161,6 +14161,13 @@ fn copy_unique_create_new(
     extension: &str,
 ) -> std::io::Result<PathBuf> {
     let mut input = std::fs::File::open(source)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     let mut number = 1usize;
     loop {
         let target = if number == 1 {
@@ -14168,13 +14175,11 @@ fn copy_unique_create_new(
         } else {
             folder.join(format!("{stem} ({number}){extension}"))
         };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-        {
+        match options.open(&target) {
             Ok(mut output) => {
-                if let Err(error) = std::io::copy(&mut input, &mut output) {
+                if let Err(error) =
+                    std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
+                {
                     drop(output);
                     let _ = std::fs::remove_file(&target);
                     return Err(error);
@@ -17336,6 +17341,12 @@ mod tests {
         assert_eq!(album.file_name().unwrap(), "doc (2).pdf");
         assert_eq!(std::fs::read(dest.join("doc.pdf")).unwrap(), b"existing");
         assert_eq!(std::fs::read(&album).unwrap(), b"album-bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&album).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "expected owner-only mode, got {mode:o}");
+        }
 
         let part_files = std::fs::read_dir(&dest)
             .unwrap()

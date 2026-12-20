@@ -714,6 +714,7 @@ fn add_people_panel(
     palette: &Palette,
     body: Rect,
 ) {
+    app.prune_call_invite_selection();
     let locale = app.locale;
     let limit = app.call_invite_limit();
     let new_selected = app.selected_new_invite_count();
@@ -801,52 +802,86 @@ fn add_people_panel(
             theme::reveal_focus_in(ui, &search);
             if !selected_labels.is_empty() {
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for (id, name) in &selected_labels {
-                        let chip_text = format!("{name} ×");
-                        let font = theme::medium(12.0);
-                        let galley =
-                            ui.painter()
-                                .layout_no_wrap(chip_text.clone(), font, palette.on_accent);
-                        let chip_width = (galley.size().x + 34.0).min(body.width());
-                        let (chip_rect, chip_resp) =
-                            ui.allocate_exact_size(vec2(chip_width, 26.0), egui::Sense::click());
-                        let chip_resp = chip_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        theme::reveal_focus(&chip_resp);
-                        chip_resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str())
+                egui::ScrollArea::vertical()
+                    .id_salt("call-add-people-chips")
+                    .max_height(64.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            let max_name_width = (body.width() - 46.0).max(20.0);
+                            for (id, name) in &selected_labels {
+                                let name_line = widgets::line(
+                                    ui,
+                                    name,
+                                    theme::medium(12.0),
+                                    palette.on_accent,
+                                    max_name_width,
+                                    1,
+                                );
+                                let chip_width = (name_line.size().x + 46.0).min(body.width());
+                                let (chip_rect, chip_resp) = ui.allocate_exact_size(
+                                    vec2(chip_width, 26.0),
+                                    egui::Sense::click(),
+                                );
+                                let chip_resp =
+                                    chip_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                theme::reveal_focus(&chip_resp);
+                                chip_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        true,
+                                        name.as_str(),
+                                    )
+                                });
+                                if ui.is_rect_visible(chip_rect) {
+                                    let bg = if chip_resp.hovered() || chip_resp.has_focus() {
+                                        palette.accent_hover
+                                    } else {
+                                        palette.accent
+                                    };
+                                    ui.painter().rect_filled(
+                                        chip_rect,
+                                        egui::CornerRadius::same(13),
+                                        bg,
+                                    );
+                                    theme::focus_outline(ui, chip_resp.id, chip_rect, 13.0);
+                                    let pic = app.call_invite_avatar(id);
+                                    let av = Rect::from_center_size(
+                                        egui::pos2(chip_rect.left() + 13.0, chip_rect.center().y),
+                                        Vec2::splat(20.0),
+                                    );
+                                    widgets::paint_avatar(
+                                        ui,
+                                        palette,
+                                        av,
+                                        name,
+                                        id,
+                                        pic.as_deref(),
+                                    );
+                                    name_line.paint(
+                                        ui,
+                                        egui::pos2(
+                                            chip_rect.left() + 27.0,
+                                            chip_rect.center().y - name_line.size().y / 2.0,
+                                        ),
+                                        palette.on_accent,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(chip_rect.right() - 10.0, chip_rect.center().y),
+                                        egui::Align2::CENTER_CENTER,
+                                        "×",
+                                        theme::medium(12.0),
+                                        palette.on_accent,
+                                    );
+                                }
+                                if chip_resp.clicked() {
+                                    app.actions
+                                        .push(Action::ToggleCallInviteCandidate(id.clone()));
+                                }
+                            }
                         });
-                        if ui.is_rect_visible(chip_rect) {
-                            let bg = if chip_resp.hovered() || chip_resp.has_focus() {
-                                palette.accent_hover
-                            } else {
-                                palette.accent
-                            };
-                            ui.painter()
-                                .rect_filled(chip_rect, egui::CornerRadius::same(13), bg);
-                            theme::focus_outline(ui, chip_resp.id, chip_rect, 13.0);
-                            let pic = app.call_invite_avatar(id);
-                            let av = Rect::from_center_size(
-                                egui::pos2(chip_rect.left() + 13.0, chip_rect.center().y),
-                                Vec2::splat(20.0),
-                            );
-                            widgets::paint_avatar(ui, palette, av, name, id, pic.as_deref());
-                            ui.painter().galley(
-                                egui::pos2(
-                                    chip_rect.left() + 27.0,
-                                    chip_rect.center().y - galley.size().y / 2.0,
-                                ),
-                                galley,
-                                palette.on_accent,
-                            );
-                        }
-                        if chip_resp.clicked() {
-                            app.actions
-                                .push(Action::ToggleCallInviteCandidate(id.clone()));
-                        }
-                    }
-                });
+                    });
                 ui.add_space(8.0);
                 let add_label = gettext(locale, "Add to call");
                 let (btn_rect, btn_resp) =
@@ -3531,5 +3566,81 @@ mod tests {
                 "bound={bound}: {labels:?}"
             );
         }
+    }
+
+    #[test]
+    fn add_people_chips_prune_locked_contacts_and_keep_submit_visible_at_min_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        );
+        app.call_account = Some(app.account().id.clone());
+        let mut selected = Vec::new();
+        for i in 0..10 {
+            let id = format!("15550000{i:03}@s.whatsapp.net");
+            let name = format!("Very Long Contact Name Number {i} For Chip Wrapping");
+            app.chats.push(crate::model::Chat::new(id.clone(), name));
+            selected.push(id);
+        }
+        // Lock the first selected contact before rendering.
+        app.chats[0].locked = true;
+        app.call_add_people_selected = selected;
+        app.call = Some(CallUpdate {
+            generation: 3,
+            chat: "15550009999@s.whatsapp.net".into(),
+            direction: crate::model::CallDirection::Outgoing,
+            video: false,
+            phase: CallPhase::Active,
+            started: Some(Instant::now()),
+            muted: false,
+            camera_on: false,
+            speaker_muted: false,
+            remote_video: false,
+            video_requested: false,
+            outcome: None,
+            peer_audio: None,
+            lost_devices: Vec::new(),
+            microphone: None,
+            speaker: None,
+            camera: None,
+            group: None,
+        });
+        app.call_panel = Some(crate::app::CallSidePanel::AddPeople);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.set_embed_viewports(true);
+        crate::theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, CALL_WINDOW_MIN)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input.clone(), |ui| show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(input, |ui| show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+
+        assert!(
+            !app.call_add_people_selected
+                .contains(&"15550000000@s.whatsapp.net".to_owned()),
+            "newly locked contact must be pruned before rendering chips"
+        );
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let find_bounds = |name: &str| {
+            tree.nodes.iter().find_map(|(_, node)| {
+                node.label()
+                    .is_some_and(|label| label == name)
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+        };
+        let add_to_call = find_bounds("Add to call").expect("Add to call button must be visible");
+        let hang_up = find_bounds("Hang up").expect("Hang up button must be visible");
+        assert!(
+            add_to_call.y1 <= f64::from(CALL_WINDOW_MIN.y) + 1.0
+                && add_to_call.y1 <= hang_up.y0 + 1.0,
+            "Add to call pushed out of view at min size: add_to_call={add_to_call:?} hang_up={hang_up:?}"
+        );
     }
 }

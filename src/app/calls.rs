@@ -327,6 +327,25 @@ impl App {
         self.with_call_account(|app| app.display_name(id))
     }
 
+    /// Removes any selected invite candidate that became locked or blocked on
+    /// the active call's account so it never renders as a chip or loads an avatar.
+    pub fn prune_call_invite_selection(&mut self) {
+        if self.call_add_people_selected.is_empty() {
+            return;
+        }
+        let mut selected = std::mem::take(&mut self.call_add_people_selected);
+        self.with_call_account(|app| {
+            let locked: std::collections::HashSet<&str> = app
+                .chats
+                .iter()
+                .filter(|chat| chat.locked)
+                .map(|chat| chat.id.as_str())
+                .collect();
+            selected.retain(|id| !locked.contains(id.as_str()) && !app.blocklist.contains(id));
+        });
+        self.call_add_people_selected = selected;
+    }
+
     /// Clears a finished call snapshot immediately (e.g. when closing the call
     /// window during its farewell).
     pub(crate) fn clear_finished_call(&mut self) {

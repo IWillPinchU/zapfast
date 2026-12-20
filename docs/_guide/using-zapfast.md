@@ -545,10 +545,12 @@ downloads, and shows the message in the chat. A click on the
 empty space around the picture, at any zoom, or Escape, closes the viewer. It also closes
 when its chat is removed, becomes locked outside the unlocked folder, or when
 you close the locked folder. **Save** in a downloaded attachment's right-click menu (or the download button
-in the image viewer header) copies the file straight to your Downloads folder.
-**Save as…** keeps a copy wherever you choose (also available by right-clicking
-a photo or video in the viewer, and on downloaded document cards beside **Open**
-for supported file types). **Show in folder** opens
+in the image viewer header) copies the file straight to your Downloads folder;
+in Flatpak, or when Downloads is unavailable or returns `PermissionDenied` or
+`ReadOnlyFilesystem`, it opens a destination dialog instead so you can choose
+where to save the file. **Save as…** keeps a copy wherever you choose (also
+available by right-clicking a photo or video in the viewer, and on downloaded
+document cards beside **Open** for supported file types). **Show in folder** opens
 the attachment's folder and selects the file when the file manager supports it.
 
 A motion photo has a play button in its corner. Click it to download the short

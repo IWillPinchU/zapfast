@@ -12413,18 +12413,20 @@ fn document_card(
 
             let upper_start = ui.cursor().min;
             if let Some(bytes) = preview_bytes {
-                let uri = thumbnail_uri(ui.ctx(), &message.chat, &message.id, bytes);
                 let (thumb_rect, _) = ui
                     .allocate_exact_size(vec2(card_width, DOCUMENT_PREVIEW_HEIGHT), Sense::hover());
-                egui::Image::new(uri)
-                    .fit_to_exact_size(thumb_rect.size())
-                    .corner_radius(CornerRadius {
-                        nw: 8,
-                        ne: 8,
-                        sw: 0,
-                        se: 0,
-                    })
-                    .paint_at(ui, thumb_rect);
+                if ui.is_rect_visible(thumb_rect) {
+                    let uri = thumbnail_uri(ui.ctx(), &message.chat, &message.id, bytes);
+                    egui::Image::new(uri)
+                        .fit_to_exact_size(thumb_rect.size())
+                        .corner_radius(CornerRadius {
+                            nw: 8,
+                            ne: 8,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .paint_at(ui, thumb_rect);
+                }
             }
 
             Frame::new()
@@ -12435,6 +12437,7 @@ fn document_card(
                         vec2(inner_width, 46.0 + taller),
                         Layout::left_to_right(egui::Align::Center),
                         |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
                             document_badge(ui, &palette, ext.as_deref());
                             ui.add_space(10.0);
                             ui.vertical(|ui| {

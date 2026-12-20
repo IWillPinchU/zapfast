@@ -14167,8 +14167,8 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
         let device = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
         let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
             || ((device.starts_with("COM") || device.starts_with("LPT"))
-                && device.len() == 4
-                && device[3..].chars().all(|c| c.is_ascii_digit()));
+                && device.chars().count() == 4
+                && matches!(device.chars().nth(3), Some('0'..='9' | '¹' | '²' | '³')));
         if reserved {
             format!("_{stem}")
         } else {
@@ -17147,6 +17147,12 @@ mod tests {
 
         let device = save_attachment_directly(&source, root.path(), "CON.txt").unwrap();
         assert_eq!(device.file_name().unwrap(), "_CON.txt");
+
+        let com_sup = save_attachment_directly(&source, root.path(), "COM¹.txt").unwrap();
+        assert_eq!(com_sup.file_name().unwrap(), "_COM¹.txt");
+
+        let lpt_sup = save_attachment_directly(&source, root.path(), "LPT².pdf").unwrap();
+        assert_eq!(lpt_sup.file_name().unwrap(), "_LPT².pdf");
 
         let empty = save_attachment_directly(&source, root.path(), "...").unwrap();
         assert_eq!(empty.file_name().unwrap(), "attachment");

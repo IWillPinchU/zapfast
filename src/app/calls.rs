@@ -35,6 +35,15 @@ pub struct CallPerson {
     pub video: bool,
 }
 
+/// Which side panel is open inside the call window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallSidePanel {
+    /// Group call roster: "In this call", "Invited" with Ring, and "Add people ›" for ad-hoc calls.
+    Participants,
+    /// Contact picker for inviting people into the active call.
+    AddPeople,
+}
+
 /// One contact that can be invited into the active call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallInviteCandidate {
@@ -110,9 +119,9 @@ impl App {
         }
     }
 
-    /// Clears the "Add people" panel state (closed, empty search and selection).
+    /// Clears the call side panel state (closed, empty search and selection).
     pub(crate) fn reset_call_add_people(&mut self) {
-        self.call_add_people_open = false;
+        self.call_panel = None;
         self.call_add_people_search.clear();
         self.call_add_people_selected.clear();
     }
@@ -310,6 +319,12 @@ impl App {
     /// profile picture downloads.
     pub fn call_invite_avatar(&mut self, id: &str) -> Option<std::path::PathBuf> {
         self.with_call_account(|app| app.avatar(id))
+    }
+
+    /// Resolves a contact's display name on the active call's account (used for
+    /// selected invite chips when filtered out by the search query).
+    pub fn call_invite_name(&mut self, id: &str) -> String {
+        self.with_call_account(|app| app.display_name(id))
     }
 
     /// Clears a finished call snapshot immediately (e.g. when closing the call
@@ -1130,10 +1145,40 @@ impl App {
                         .call
                         .as_ref()
                         .is_some_and(|call| call.phase.is_connected());
-                if allowed && !self.call_add_people_open {
-                    self.call_add_people_open = true;
+                if allowed && self.call_panel.is_none() {
+                    self.call_panel = Some(
+                        if self.call.as_ref().is_some_and(|call| call.group.is_some()) {
+                            CallSidePanel::Participants
+                        } else {
+                            CallSidePanel::AddPeople
+                        },
+                    );
                 } else {
                     self.reset_call_add_people();
+                }
+            }
+            Action::OpenCallAddPeople => {
+                let allowed = crate::calls::group_calls_enabled()
+                    && !self.call_is_private()
+                    && self
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| call.phase.is_connected());
+                if allowed {
+                    self.call_panel = Some(CallSidePanel::AddPeople);
+                }
+            }
+            Action::OpenCallParticipants => {
+                let allowed = crate::calls::group_calls_enabled()
+                    && !self.call_is_private()
+                    && self
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| call.phase.is_connected() && call.group.is_some());
+                if allowed {
+                    self.call_panel = Some(CallSidePanel::Participants);
+                    self.call_add_people_search.clear();
+                    self.call_add_people_selected.clear();
                 }
             }
             Action::CloseCallAddPeople => self.reset_call_add_people(),
@@ -2631,7 +2676,7 @@ mod tests {
         assert_eq!(search_all[0].name, "Alice");
 
         app.apply(Action::ToggleCallAddPeople, &ctx);
-        assert!(app.call_add_people_open);
+        assert_eq!(app.call_panel, Some(CallSidePanel::AddPeople));
         app.apply(
             Action::ToggleCallInviteCandidate("15550000002@s.whatsapp.net".into()),
             &ctx,
@@ -2645,7 +2690,7 @@ mod tests {
             Action::InviteToCall(app.call_add_people_selected.clone()),
             &ctx,
         );
-        assert!(!app.call_add_people_open);
+        assert_eq!(app.call_panel, None);
         assert!(app.call_add_people_selected.is_empty());
         assert!(sent(&mut commands).iter().any(|cmd| matches!(
             cmd,

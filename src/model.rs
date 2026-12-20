@@ -3035,9 +3035,13 @@ pub enum Action {
     DeclineCall,
     /// Ends the current call.
     HangupCall,
-    /// Opens or closes the "Add people" panel inside the call window.
+    /// Opens or closes the call's side panel (Participants for group calls, Add people for 1:1).
     ToggleCallAddPeople,
-    /// Closes the "Add people" panel inside the call window.
+    /// Switches the call's side panel directly to the Add people contact picker.
+    OpenCallAddPeople,
+    /// Switches the call's side panel to the group call Participants list.
+    OpenCallParticipants,
+    /// Closes the call's side panel.
     CloseCallAddPeople,
     /// Selects or deselects a contact inside the call's "Add people" panel.
     ToggleCallInviteCandidate(ChatId),

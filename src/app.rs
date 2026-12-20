@@ -983,8 +983,8 @@ pub struct App {
     pub call_floating_pos: Option<egui::Pos2>,
     /// Whether the call window is pinned always-on-top.
     pub call_window_pinned: bool,
-    /// Whether the "Add people" side panel is open inside the call window.
-    pub call_add_people_open: bool,
+    /// Which side panel is open inside the call window.
+    pub call_panel: Option<calls::CallSidePanel>,
     /// Search query typed in the call's "Add people" side panel.
     pub call_add_people_search: String,
     /// Contacts selected in the call's "Add people" side panel.
@@ -1935,7 +1935,7 @@ impl App {
             call_floating_size: crate::ui::call::FLOATING_DEFAULT,
             call_floating_pos: None,
             call_window_pinned: false,
-            call_add_people_open: false,
+            call_panel: None,
             call_add_people_search: String::new(),
             call_add_people_selected: Vec::new(),
             call_viewport: crate::ui::call::CallViewportState::default(),
@@ -8604,6 +8604,8 @@ impl App {
             | Action::ToggleCallPin
             | Action::DismissCallFarewell
             | Action::ToggleCallAddPeople
+            | Action::OpenCallAddPeople
+            | Action::OpenCallParticipants
             | Action::CloseCallAddPeople
             | Action::ToggleCallInviteCandidate(_)
             | Action::InviteToCall(_)
@@ -14169,7 +14171,7 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
 }
 
 mod calls;
-pub use calls::{CallInviteCandidate, CallPerson};
+pub use calls::{CallInviteCandidate, CallPerson, CallSidePanel};
 
 /// The composer characters in `start..end`, if the range is a real one.
 fn composer_char_range(text: &str, start: usize, end: usize) -> Option<String> {

@@ -3233,7 +3233,11 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             }
             "call-add-people" => {
                 call_sample(app, false, false);
-                app.call_add_people_open = true;
+                app.call_panel = Some(crate::app::CallSidePanel::AddPeople);
+            }
+            "call-participants" => {
+                group_call_sample(app, false, false);
+                app.call_panel = Some(crate::app::CallSidePanel::Participants);
             }
             "call-entries" => {
                 // Calls among the open chat's messages, as WhatsApp files them.
@@ -10891,6 +10895,7 @@ mod tests {
             "call-floating",
             "call-floating-video",
             "call-add-people",
+            "call-participants",
             "call-group",
             "call-group-active",
             "call-group-video",
@@ -29559,7 +29564,7 @@ mod call_surface_tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         app.attach(&ctx);
-        assert!(app.call_add_people_open);
+        assert_eq!(app.call_panel, Some(crate::app::CallSidePanel::AddPeople));
         assert!(!app.call_surface_hidden);
 
         let shown = labels(&mut app, &ctx);
@@ -29589,7 +29594,7 @@ mod call_surface_tests {
         );
         output.textures_delta.clear();
         assert!(
-            !app.call_add_people_open,
+            app.call_panel.is_none(),
             "Escape should close the Add people panel"
         );
         assert!(

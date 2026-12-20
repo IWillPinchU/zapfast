@@ -61,8 +61,10 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         return;
     }
     if app.image_preview.is_some() {
-        video_keys(app, ctx);
-        preview_keys(app, ctx);
+        if !egui::Popup::is_any_open(ctx) {
+            video_keys(app, ctx);
+            preview_keys(app, ctx);
+        }
         return;
     }
     if app.sticker_view.is_some() {
@@ -3113,5 +3115,34 @@ mod tests {
             assert!(press(&mut app, &ctx, key, Modifiers::NONE));
             assert!(app.actions.is_empty());
         }
+    }
+
+    #[test]
+    fn preview_leaves_escape_and_space_to_an_open_popup() {
+        let (_root, mut app, _ids) = app_with_chats(1);
+        let ctx = egui::Context::default();
+        app.image_preview = Some(crate::image_preview::PreviewState::new(
+            Some(std::path::PathBuf::from("/cache/clip.mp4")),
+            "fixture".into(),
+            "m1".into(),
+        ));
+        egui::Popup::open_id(&ctx, egui::Id::unique("video-menu"));
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        app.actions.clear();
+        assert!(press(&mut app, &ctx, Key::Escape, Modifiers::NONE));
+        assert!(app.actions.is_empty());
+
+        app.actions.clear();
+        assert!(press(&mut app, &ctx, Key::Space, Modifiers::NONE));
+        assert!(app.actions.is_empty());
+
+        egui::Popup::close_all(&ctx);
+        app.actions.clear();
+        assert!(!press(&mut app, &ctx, Key::Escape, Modifiers::NONE));
+        assert!(matches!(
+            app.actions.as_slice(),
+            [Action::CloseImagePreview]
+        ));
     }
 }

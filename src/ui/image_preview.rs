@@ -485,8 +485,9 @@ fn header(
                     }));
                 }
                 match saved {
-                    // Already on the computer: hand it to the save dialog, the
-                    // way the message menu does.
+                    // Already on the computer: save directly to Downloads
+                    // without closing the viewer. Right-click the media for
+                    // Save as….
                     Some(path) => {
                         let name = path
                             .file_name()
@@ -499,12 +500,11 @@ fn header(
                             18.0,
                             palette.secondary,
                             palette.text,
-                            crate::i18n::gettext(app.locale, "Save as…").as_ref(),
+                            crate::i18n::gettext(app.locale, "Save").as_ref(),
                         )
                         .clicked()
                         {
-                            actions.push(Action::CloseImagePreview);
-                            actions.push(Action::SaveAttachmentAs { path, name });
+                            actions.push(Action::SaveAttachment { path, name });
                         }
                     }
                     // Not here yet: fetch it, and return to the chat with it.
@@ -788,6 +788,20 @@ fn still(
                     {
                         app.actions.push(Action::OpenFile(path.clone()));
                     }
+                    if ui
+                        .button(crate::i18n::gettext(app.locale, "Save as…"))
+                        .clicked()
+                    {
+                        let name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("attachment")
+                            .to_owned();
+                        app.actions.push(Action::SaveAttachmentAs {
+                            path: path.clone(),
+                            name,
+                        });
+                    }
                 },
             );
             None
@@ -972,6 +986,24 @@ fn video(
     // covered the window on its own.
     if response.double_clicked() && path.is_some() {
         actions.push(Action::CloseImagePreview);
+    }
+    if let Some(path) = path {
+        let save_label = crate::i18n::gettext(app.locale, "Save as…");
+        fastframe_ui::Menu::new()
+            .min_width(180.0)
+            .show_context(&response, |ui| {
+                if crate::ui::menu::item(ui, Some(Icon::Download), &save_label) {
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("video.mp4")
+                        .to_owned();
+                    app.actions.push(Action::SaveAttachmentAs {
+                        path: path.to_owned(),
+                        name,
+                    });
+                }
+            });
     }
     if let (Some(status), Some(path)) = (status.as_ref(), path) {
         // Loaded in the player: the bubble's own controls, along the bottom of
@@ -1954,6 +1986,105 @@ mod tests {
             field_panels(stage, stage)
                 .iter()
                 .all(|panel| panel.area() == 0.0)
+        );
+    }
+
+    #[test]
+    fn toolbar_save_button_saves_directly_without_closing_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.png");
+        std::fs::write(&photo, b"png").unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        );
+        let item = MediaItem {
+            id: "m1".into(),
+            card: None,
+            timestamp: 0,
+            video: false,
+            path: Some(photo.clone()),
+            thumbnail: None,
+            sender: "peer@s.whatsapp.net".into(),
+            sender_name: Some("Ada".into()),
+        };
+        let preview = PreviewState::new(
+            Some(photo.clone()),
+            "peer@s.whatsapp.net".into(),
+            "m1".into(),
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut save_rect: Option<Rect> = None;
+        let mut actions = Vec::new();
+        for frame in 0..2 {
+            let mut events = Vec::new();
+            if frame == 1 {
+                let pos = save_rect
+                    .expect("Save icon button should be laid out")
+                    .center();
+                events.push(egui::Event::PointerMoved(pos));
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 60.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    header(
+                        &mut app,
+                        ui,
+                        &preview,
+                        Some(&item),
+                        "peer@s.whatsapp.net",
+                        false,
+                        &mut actions,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            if frame == 0 {
+                let update = out.platform_output.accesskit_update.unwrap();
+                save_rect = update.nodes.into_iter().find_map(|(_, node)| {
+                    if node.label() == Some("Save") {
+                        node.bounds().map(|b| {
+                            Rect::from_min_max(
+                                pos2(b.x0 as f32, b.y0 as f32),
+                                pos2(b.x1 as f32, b.y1 as f32),
+                            )
+                        })
+                    } else {
+                        None
+                    }
+                });
+            }
+        }
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::SaveAttachment { path, name } if path == &photo && name == "photo.png"
+            )),
+            "expected Action::SaveAttachment, got {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::CloseImagePreview)),
+            "toolbar Save must keep the preview open: {actions:?}"
         );
     }
 }

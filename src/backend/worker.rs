@@ -8935,45 +8935,51 @@ impl Worker {
                     }
                 });
             }
+            Command::SaveAttachment { source, name } => {
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                let locale = self.locale;
+
+                tokio::task::spawn_blocking(move || {
+                    let event = if !in_flatpak()
+                        && let Some(downloads) = directories::UserDirs::new()
+                            .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+                    {
+                        match save_attachment_directly(&source, &downloads, &name) {
+                            Ok(target) => Some(Event::Info(
+                                crate::i18n::gettext(locale, "Saved to {path}")
+                                    .replace("{path}", &target.display().to_string()),
+                            )),
+                            Err(error) if should_fallback_to_save_dialog(error.kind()) => {
+                                save_attachment_via_dialog(&source, &name, locale)
+                            }
+                            Err(error) => Some(Event::Error(
+                                crate::i18n::gettext(
+                                    locale,
+                                    "Could not save the attachment: {error}",
+                                )
+                                .replace("{error}", &error.to_string()),
+                            )),
+                        }
+                    } else {
+                        save_attachment_via_dialog(&source, &name, locale)
+                    };
+                    if let Some(event) = event {
+                        let _ = events.send(event);
+                        waker.wake();
+                    }
+                });
+            }
             Command::SaveAttachmentAs { source, name } => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
                 let locale = self.locale;
 
                 tokio::task::spawn_blocking(move || {
-                    let mut dialog = rfd::FileDialog::new()
-                        .set_title(crate::i18n::gettext(locale, "Save attachment"))
-                        .set_file_name(&name);
-                    if let Some(downloads) = directories::UserDirs::new()
-                        .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
-                    {
-                        dialog = dialog.set_directory(downloads);
+                    if let Some(event) = save_attachment_via_dialog(&source, &name, locale) {
+                        let _ = events.send(event);
+                        waker.wake();
                     }
-                    // Cancelling the dialog saves nothing and says nothing.
-                    let Some(target) = dialog.save_file() else {
-                        return;
-                    };
-                    let event = match copy_unless_same_file(&source, &target) {
-                        Ok(()) => Event::Info(
-                            crate::i18n::gettext(locale, "Saved {}").replacen(
-                                "{}",
-                                &target
-                                    .file_name()
-                                    .map_or_else(
-                                        || name.clone(),
-                                        |name| name.to_string_lossy().into_owned(),
-                                    )
-                                    .to_string(),
-                                1,
-                            ),
-                        ),
-                        Err(error) => Event::Error(
-                            crate::i18n::gettext(locale, "Could not save the attachment: {error}")
-                                .replace("{error}", &error.to_string()),
-                        ),
-                    };
-                    let _ = events.send(event);
-                    waker.wake();
                 });
             }
             Command::AttachmentMissing {
@@ -14114,44 +14120,233 @@ fn is_same_file(source: &Path, target: &Path) -> bool {
     false
 }
 
-/// Reserve each destination atomically, including when another save is racing
-/// us. Checking existence before fs::copy could still overwrite a user's file.
-fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
-    use std::io::ErrorKind;
-    let name = Path::new(name)
-        .file_name()
-        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Invalid attachment name"))?;
-    let path = Path::new(name);
-    let stem = path.file_stem().unwrap_or(name).to_string_lossy();
-    let extension = path
-        .extension()
-        .map(|value| format!(".{}", value.to_string_lossy()))
-        .unwrap_or_default();
-    let mut input = std::fs::File::open(source)?;
+/// Publishes `staging` at `{stem}{extension}` or `{stem} ({n}){extension}`
+/// using `publish`, which must refuse to overwrite an existing file atomically
+/// (returning `ErrorKind::AlreadyExists`). On any other error `staging` is
+/// dropped and cleaned up without touching existing files.
+fn publish_unique_with(
+    folder: &Path,
+    stem: &str,
+    extension: &str,
+    mut staging: tempfile::TempPath,
+    mut publish: impl FnMut(
+        tempfile::TempPath,
+        &Path,
+    ) -> std::result::Result<(), tempfile::PathPersistError>,
+) -> std::io::Result<PathBuf> {
     let mut number = 1usize;
     loop {
         let target = if number == 1 {
-            folder.join(name)
+            folder.join(format!("{stem}{extension}"))
         } else {
             folder.join(format!("{stem} ({number}){extension}"))
         };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-        {
+        match publish(staging, &target) {
+            Ok(()) => return Ok(target),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staging = err.path;
+                number += 1;
+            }
+            Err(err) => return Err(err.error),
+        }
+    }
+}
+
+/// Creates `{stem}{extension}` or `{stem} ({n}){extension}` exclusively via
+/// `create_new(true)` for album exports on filesystems where atomic
+/// no-overwrite publication (`persist_noclobber`) is unsupported.
+fn copy_unique_create_new(
+    source: &Path,
+    folder: &Path,
+    stem: &str,
+    extension: &str,
+) -> std::io::Result<PathBuf> {
+    let mut input = std::fs::File::open(source)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut number = 1usize;
+    loop {
+        let target = if number == 1 {
+            folder.join(format!("{stem}{extension}"))
+        } else {
+            folder.join(format!("{stem} ({number}){extension}"))
+        };
+        match options.open(&target) {
             Ok(mut output) => {
-                if let Err(error) = std::io::copy(&mut input, &mut output) {
+                if let Err(error) =
+                    std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
+                {
                     drop(output);
                     let _ = std::fs::remove_file(&target);
                     return Err(error);
                 }
                 return Ok(target);
             }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Reserve each destination atomically, including when another save is racing
+/// us. Checking existence before fs::copy could still overwrite a user's file.
+fn save_copy_with_publish(
+    source: &Path,
+    folder: &Path,
+    name: &str,
+    allow_create_new_fallback: bool,
+    publish: impl FnMut(
+        tempfile::TempPath,
+        &Path,
+    ) -> std::result::Result<(), tempfile::PathPersistError>,
+) -> std::io::Result<PathBuf> {
+    let raw = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = crate::safety::plain_file_name(raw)
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || crate::safety::disguises(c)
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ']);
+    let (mut stem, extension) = match trimmed.rsplit_once('.') {
+        Some((stem, ext)) if !stem.trim_matches(['.', ' ']).is_empty() => {
+            let ext = ext.trim_end_matches(['.', ' ']);
+            let safe_ext =
+                if !ext.is_empty() && ext.len() <= 32 && !ext.chars().any(char::is_whitespace) {
+                    format!(".{ext}")
+                } else {
+                    String::new()
+                };
+            (stem.to_owned(), safe_ext)
+        }
+        _ => (trimmed.to_owned(), String::new()),
+    };
+    cut_to_bytes(&mut stem, MAX_STEM_BYTES);
+    let stem = stem
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', ' ']);
+    let stem = if stem.is_empty() {
+        "attachment".to_owned()
+    } else {
+        let device = stem
+            .split('.')
+            .next()
+            .unwrap_or(stem)
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            device.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+        ) || ((device.starts_with("COM") || device.starts_with("LPT"))
+            && device.chars().count() == 4
+            && matches!(device.chars().nth(3), Some('0'..='9' | '¹' | '²' | '³')));
+        if reserved {
+            format!("_{stem}")
+        } else {
+            stem.to_owned()
+        }
+    };
+    let mut input = std::fs::File::open(source)?;
+    let mut output = tempfile::Builder::new()
+        .prefix(".zapfast-save.")
+        .suffix(".part")
+        .tempfile_in(folder)?;
+    std::io::copy(&mut input, output.as_file_mut())?;
+    output.as_file_mut().sync_all()?;
+    match publish_unique_with(folder, &stem, &extension, output.into_temp_path(), publish) {
+        Err(error)
+            if allow_create_new_fallback && error.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            copy_unique_create_new(source, folder, &stem, &extension)
+        }
+        result => result,
+    }
+}
+
+/// Saves an album attachment to `folder`. Prefers atomic `persist_noclobber`,
+/// falling back to `create_new(true)` only when atomic publication is
+/// unsupported (such as some network shares) so existing album exports keep
+/// working without overwriting files.
+fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+    save_copy_with_publish(source, folder, name, true, |temp, target| {
+        temp.persist_noclobber(target)
+    })
+}
+
+/// Whether a direct-save failure should open the destination dialog instead
+/// of showing a hard error.
+fn should_fallback_to_save_dialog(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::ReadOnlyFilesystem
+            | std::io::ErrorKind::Unsupported
+    )
+}
+
+/// Ensures `folder` exists, then saves a uniquely named copy of `source` into it
+/// using strict atomic no-overwrite publication.
+fn save_attachment_directly(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    save_copy_with_publish(source, folder, name, false, |temp, target| {
+        temp.persist_noclobber(target)
+    })
+}
+
+/// Whether the process is running inside a Flatpak sandbox, where direct writes
+/// to the host Downloads folder are blocked and the portal save dialog is used.
+fn in_flatpak() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("FLATPAK_ID").is_some()
+}
+
+/// Opens the native/portal save dialog for `source`, returning the resulting
+/// toast event or `None` if the user cancelled.
+fn save_attachment_via_dialog(
+    source: &Path,
+    name: &str,
+    locale: crate::i18n::Locale,
+) -> Option<Event> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(crate::i18n::gettext(locale, "Save attachment"))
+        .set_file_name(name);
+    if let Some(downloads) =
+        directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+    {
+        dialog = dialog.set_directory(downloads);
+    }
+    // Cancelling the dialog saves nothing and says nothing.
+    let target = dialog.save_file()?;
+    Some(match copy_unless_same_file(source, &target) {
+        Ok(()) => Event::Info(
+            crate::i18n::gettext(locale, "Saved {}").replacen(
+                "{}",
+                &target
+                    .file_name()
+                    .map_or_else(
+                        || name.to_owned(),
+                        |name| name.to_string_lossy().into_owned(),
+                    )
+                    .to_string(),
+                1,
+            ),
+        ),
+        Err(error) => Event::Error(
+            crate::i18n::gettext(locale, "Could not save the attachment: {error}")
+                .replace("{error}", &error.to_string()),
+        ),
+    })
 }
 
 /// Converts optional protocol dimensions and file size into local attachment metadata.
@@ -17005,6 +17200,445 @@ mod tests {
         );
         assert_eq!(std::fs::read(first).unwrap(), b"synthetic picture");
         assert_eq!(std::fs::read(second).unwrap(), b"synthetic picture");
+    }
+
+    #[test]
+    fn save_attachment_directly_creates_folder_and_avoids_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.pdf");
+        std::fs::write(&source, b"first").unwrap();
+        let folder = root.path().join("Downloads").join("nested");
+        let saved1 = save_attachment_directly(&source, &folder, "report.pdf").unwrap();
+        let saved2 = save_attachment_directly(&source, &folder, "report.pdf").unwrap();
+        assert_eq!(saved1.file_name().unwrap(), "report.pdf");
+        assert_eq!(saved2.file_name().unwrap(), "report (2).pdf");
+        assert_eq!(std::fs::read(&saved1).unwrap(), b"first");
+        assert_eq!(std::fs::read(&saved2).unwrap(), b"first");
+    }
+
+    #[test]
+    fn save_attachment_directly_truncates_overlong_document_names() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.pdf");
+        std::fs::write(&source, b"payload").unwrap();
+        let long_name = format!("{}.pdf", "a".repeat(260));
+        let saved = save_attachment_directly(&source, root.path(), &long_name).unwrap();
+        let file_name = saved.file_name().unwrap().to_string_lossy();
+        assert!(file_name.ends_with(".pdf"));
+        assert!(
+            file_name.len() <= MAX_STEM_BYTES + 4,
+            "unexpectedly long filename: {} bytes",
+            file_name.len()
+        );
+    }
+
+    #[test]
+    fn save_attachment_directly_sanitizes_unsafe_names() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.bin");
+        std::fs::write(&source, b"data").unwrap();
+        let traversal =
+            save_attachment_directly(&source, root.path(), r"..\..\evil:name?.pdf").unwrap();
+        assert_eq!(traversal.parent().unwrap(), root.path());
+        assert_eq!(traversal.file_name().unwrap(), "evil_name_.pdf");
+
+        let device = save_attachment_directly(&source, root.path(), "CON.txt").unwrap();
+        assert_eq!(device.file_name().unwrap(), "_CON.txt");
+
+        let device_space =
+            save_attachment_directly(&source, root.path(), "CON .draft.txt").unwrap();
+        assert_eq!(device_space.file_name().unwrap(), "_CON .draft.txt");
+
+        let conin = save_attachment_directly(&source, root.path(), "CONIN$.txt").unwrap();
+        assert_eq!(conin.file_name().unwrap(), "_CONIN$.txt");
+
+        let conout = save_attachment_directly(&source, root.path(), "CONOUT$.txt").unwrap();
+        assert_eq!(conout.file_name().unwrap(), "_CONOUT$.txt");
+
+        let clock = save_attachment_directly(&source, root.path(), "CLOCK$.txt").unwrap();
+        assert_eq!(clock.file_name().unwrap(), "_CLOCK$.txt");
+
+        let com_sup = save_attachment_directly(&source, root.path(), "COM¹.txt").unwrap();
+        assert_eq!(com_sup.file_name().unwrap(), "_COM¹.txt");
+
+        let lpt_sup = save_attachment_directly(&source, root.path(), "LPT².pdf").unwrap();
+        assert_eq!(lpt_sup.file_name().unwrap(), "_LPT².pdf");
+
+        let empty = save_attachment_directly(&source, root.path(), "...").unwrap();
+        assert_eq!(empty.file_name().unwrap(), "attachment");
+    }
+
+    #[test]
+    fn save_attachment_directly_preserves_punctuation_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.bin");
+        std::fs::write(&source, b"data").unwrap();
+        let cpp = save_attachment_directly(&source, root.path(), "hello.c++").unwrap();
+        assert_eq!(cpp.file_name().unwrap(), "hello.c++");
+
+        let custom = save_attachment_directly(&source, root.path(), "data.my_format").unwrap();
+        assert_eq!(custom.file_name().unwrap(), "data.my_format");
+    }
+
+    #[test]
+    fn save_attachment_directly_leaves_no_staging_files_on_success_or_error() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Downloads");
+        let source = root.path().join("source.pdf");
+        std::fs::write(&source, b"complete").unwrap();
+
+        let saved = save_attachment_directly(&source, &dest, "doc.pdf").unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"complete");
+        let entries: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["doc.pdf"]);
+
+        let missing = root.path().join("missing.pdf");
+        assert!(save_attachment_directly(&missing, &dest, "never.pdf").is_err());
+        let entries_after: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_after, vec!["doc.pdf"]);
+    }
+
+    #[test]
+    fn direct_save_falls_back_to_dialog_on_expected_errors() {
+        use std::io::ErrorKind;
+        assert!(should_fallback_to_save_dialog(ErrorKind::PermissionDenied));
+        assert!(should_fallback_to_save_dialog(
+            ErrorKind::ReadOnlyFilesystem
+        ));
+        assert!(should_fallback_to_save_dialog(ErrorKind::Unsupported));
+        assert!(!should_fallback_to_save_dialog(ErrorKind::NotFound));
+        assert!(!should_fallback_to_save_dialog(ErrorKind::StorageFull));
+    }
+
+    #[test]
+    fn album_save_falls_back_to_create_new_on_unsupported_while_direct_save_stays_strict() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Share");
+        std::fs::create_dir_all(&dest).unwrap();
+        let source = root.path().join("src.pdf");
+        std::fs::write(&source, b"album-bytes").unwrap();
+        std::fs::write(dest.join("doc.pdf"), b"existing").unwrap();
+
+        let unsupported = |path: tempfile::TempPath, _target: &Path| {
+            Err(tempfile::PathPersistError {
+                error: std::io::Error::from(std::io::ErrorKind::Unsupported),
+                path,
+            })
+        };
+
+        // Direct Save stays strict and returns Unsupported without creating doc (2).pdf.
+        let strict = save_copy_with_publish(&source, &dest, "doc.pdf", false, unsupported);
+        assert_eq!(strict.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        assert!(!dest.join("doc (2).pdf").exists());
+
+        // Album Save falls back to create_new(true) without overwriting existing doc.pdf.
+        let album = save_copy_with_publish(&source, &dest, "doc.pdf", true, unsupported).unwrap();
+        assert_eq!(album.file_name().unwrap(), "doc (2).pdf");
+        assert_eq!(std::fs::read(dest.join("doc.pdf")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&album).unwrap(), b"album-bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&album).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "expected owner-only mode, got {mode:o}");
+        }
+
+        let part_files = std::fs::read_dir(&dest)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".part")
+            })
+            .count();
+        assert_eq!(part_files, 0);
+    }
+
+    #[test]
+    fn publish_unique_with_handles_mid_publish_collision_and_unsupported_error() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Downloads");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        // Simulate another process creating doc.pdf right before publish runs.
+        let mut staged = tempfile::Builder::new()
+            .prefix(".zapfast-save.")
+            .suffix(".part")
+            .tempfile_in(&dest)
+            .unwrap();
+        std::io::Write::write_all(staged.as_file_mut(), b"our-bytes").unwrap();
+        let mut first_attempt = true;
+        let saved = publish_unique_with(
+            &dest,
+            "doc",
+            ".pdf",
+            staged.into_temp_path(),
+            |temp, target| {
+                if first_attempt {
+                    first_attempt = false;
+                    std::fs::write(target, b"other-process").unwrap();
+                }
+                temp.persist_noclobber(target)
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.file_name().unwrap(), "doc (2).pdf");
+        assert_eq!(
+            std::fs::read(dest.join("doc.pdf")).unwrap(),
+            b"other-process"
+        );
+        assert_eq!(std::fs::read(&saved).unwrap(), b"our-bytes");
+
+        // Simulate a filesystem where atomic no-overwrite publish is unsupported:
+        // must fail safely without overwriting doc.pdf or leaving .part files.
+        let mut staged2 = tempfile::Builder::new()
+            .prefix(".zapfast-save.")
+            .suffix(".part")
+            .tempfile_in(&dest)
+            .unwrap();
+        std::io::Write::write_all(staged2.as_file_mut(), b"never-published").unwrap();
+        let err = publish_unique_with(
+            &dest,
+            "doc",
+            ".pdf",
+            staged2.into_temp_path(),
+            |path, _target| {
+                Err(tempfile::PathPersistError {
+                    error: std::io::Error::from(std::io::ErrorKind::Unsupported),
+                    path,
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            std::fs::read(dest.join("doc.pdf")).unwrap(),
+            b"other-process"
+        );
+        let mut entries: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["doc (2).pdf", "doc.pdf"]);
+    }
+
+    #[test]
+    fn save_attachment_directly_preserves_all_files_under_concurrent_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Downloads");
+        std::fs::create_dir_all(&dest).unwrap();
+        let sources: Vec<_> = (0..4)
+            .map(|i| {
+                let p = root.path().join(format!("src-{i}.pdf"));
+                std::fs::write(&p, format!("payload-{i}")).unwrap();
+                p
+            })
+            .collect();
+        let barrier = std::sync::Barrier::new(sources.len());
+        let saved: Vec<PathBuf> = std::thread::scope(|s| {
+            let handles: Vec<_> = sources
+                .iter()
+                .map(|src| {
+                    let dest = &dest;
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        barrier.wait();
+                        save_attachment_directly(src, dest, "race.pdf").unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let unique: std::collections::HashSet<_> = saved.iter().collect();
+        assert_eq!(unique.len(), 4);
+        let mut contents: Vec<_> = saved
+            .iter()
+            .map(|p| String::from_utf8(std::fs::read(p).unwrap()).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec!["payload-0", "payload-1", "payload-2", "payload-3"]
+        );
+        let part_files = std::fs::read_dir(&dest)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".part")
+            })
+            .count();
+        assert_eq!(part_files, 0);
+    }
+
+    /// Exercises `tempfile::TempPath::persist_noclobber`'s real Unix
+    /// `hard_link` fallback on Linux by installing a seccomp BPF filter in a
+    /// dedicated child process that forces `SYS_renameat2` to return `ENOSYS`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn persist_noclobber_hard_link_fallback_handles_collision() {
+        const ENV: &str = "ZAPFAST_TEST_FORCE_RENAMEAT2_ENOSYS";
+        const TEST_NAME: &str =
+            "backend::worker::tests::persist_noclobber_hard_link_fallback_handles_collision";
+        if std::env::var_os(ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--test-threads=1")
+                .env(ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "seccomp child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            assert!(
+                stdout.contains("1 passed; 0 failed"),
+                "expected exact child test to run and pass:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        // Install a minimal BPF seccomp filter returning ENOSYS for SYS_renameat2
+        // so `rustix::fs::renameat_with(..., NOREPLACE)` triggers tempfile's
+        // `hard_link` fallback. `rustix` uses raw syscalls on Linux, so
+        // seccomp (not LD_PRELOAD) is required to intercept it.
+        const PR_SET_SECCOMP: libc::c_int = 22;
+        const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+        let mut filter = [
+            // BPF_LD | BPF_W | BPF_ABS: load seccomp_data.nr (offset 0)
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            // BPF_JMP | BPF_JEQ | BPF_K: if nr == SYS_renameat2, next, else allow
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_renameat2 as u32,
+            },
+            // BPF_RET | BPF_K: SECCOMP_RET_ERRNO | ENOSYS
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: 0x0005_0000 | (libc::ENOSYS as u32 & 0x0000_ffff),
+            },
+            // BPF_RET | BPF_K: SECCOMP_RET_ALLOW
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: 0x7fff_0000,
+            },
+        ];
+        let prog = libc::sock_fprog {
+            len: filter.len() as libc::c_ushort,
+            filter: filter.as_mut_ptr(),
+        };
+        assert_eq!(
+            unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+            0,
+            "PR_SET_NO_NEW_PRIVS failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            unsafe {
+                libc::prctl(
+                    PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                    &prog as *const libc::sock_fprog,
+                )
+            },
+            0,
+            "PR_SET_SECCOMP failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // Confirm SYS_renameat2 truly returns ENOSYS before exercising tempfile.
+        let probe = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                c"/nonexistent-zapfast-src".as_ptr(),
+                libc::AT_FDCWD,
+                c"/nonexistent-zapfast-dst".as_ptr(),
+                1u32,
+            )
+        };
+        assert_eq!(probe, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOSYS)
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Downloads");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        // 1. Existing destination collides on the hard_link fallback.
+        let source = root.path().join("src.pdf");
+        std::fs::write(&source, b"our-bytes").unwrap();
+        std::fs::write(dest.join("doc.pdf"), b"existing").unwrap();
+        let saved = save_attachment_directly(&source, &dest, "doc.pdf").unwrap();
+        assert_eq!(saved.file_name().unwrap(), "doc (2).pdf");
+        assert_eq!(std::fs::read(dest.join("doc.pdf")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"our-bytes");
+
+        // 2. Destination created right before publish collides on the hard_link fallback.
+        let mut staged = tempfile::Builder::new()
+            .prefix(".zapfast-save.")
+            .suffix(".part")
+            .tempfile_in(&dest)
+            .unwrap();
+        std::io::Write::write_all(staged.as_file_mut(), b"our-race").unwrap();
+        let mut first = true;
+        let raced = publish_unique_with(
+            &dest,
+            "race",
+            ".pdf",
+            staged.into_temp_path(),
+            |temp, target| {
+                if first {
+                    first = false;
+                    std::fs::write(target, b"competing").unwrap();
+                }
+                temp.persist_noclobber(target)
+            },
+        )
+        .unwrap();
+        assert_eq!(raced.file_name().unwrap(), "race (2).pdf");
+        assert_eq!(std::fs::read(dest.join("race.pdf")).unwrap(), b"competing");
+        assert_eq!(std::fs::read(&raced).unwrap(), b"our-race");
+
+        let part_files = std::fs::read_dir(&dest)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".part")
+            })
+            .count();
+        assert_eq!(part_files, 0);
     }
 
     /// Saving an attachment into its own folder under its own name keeps its bytes.

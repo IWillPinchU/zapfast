@@ -849,6 +849,11 @@ pub enum Command {
     /// The machine woke up from sleep: a link open across it can still look
     /// established while nothing arrives, so reconnect it now.
     Resumed,
+    /// Saves a copy of an attachment directly into the Downloads folder without prompting.
+    SaveAttachment {
+        source: std::path::PathBuf,
+        name: String,
+    },
     /// Asks where to save a copy of an attachment, then copies it there.
     SaveAttachmentAs {
         source: std::path::PathBuf,

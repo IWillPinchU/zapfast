@@ -3002,12 +3002,22 @@ fn estimated_height(message: &Message, width: f32, new_day: bool, notices: usize
         Content::Document {
             file_name, caption, ..
         } => {
-            // A long name takes a second line before it is cut.
+            // A long name takes a second line before it is cut; the bottom
+            // action bar adds 38pt, and an optional preview banner adds 100pt.
             let per_row = (attachment_name_width(bubble) / 7.5).max(1.0);
             let name_rows = (file_name.chars().count() as f32 / per_row)
                 .ceil()
                 .clamp(1.0, ATTACHMENT_NAME_ROWS as f32);
-            70.0 + (name_rows - 1.0) * 19.0 + caption_rows(caption)
+            let preview = if message
+                .thumbnail
+                .as_deref()
+                .is_some_and(|bytes| !bytes.is_empty())
+            {
+                DOCUMENT_PREVIEW_HEIGHT
+            } else {
+                0.0
+            };
+            70.0 + DOCUMENT_BAR_HEIGHT + preview + (name_rows - 1.0) * 19.0 + caption_rows(caption)
         }
         Content::Sticker { .. } => 140.0,
         Content::Audio { .. } => 60.0,
@@ -7856,6 +7866,7 @@ fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
         gettext(locale, "Open in system player"),
         gettext(locale, "Open file"),
         gettext(locale, "Copy image"),
+        gettext(locale, "Save"),
         gettext(locale, "Save as…"),
         gettext(locale, "Show in folder"),
         gettext(locale, "Downloading…"),
@@ -8414,6 +8425,17 @@ fn context_menu(
                     )
                 {
                     actions.push(Action::CopyImage(path.clone()));
+                }
+                if widgets::menu_item(
+                    ui,
+                    &palette,
+                    Some(Icon::Download),
+                    &crate::i18n::gettext(view.locale, "Save"),
+                ) {
+                    actions.push(Action::SaveAttachment {
+                        path: path.clone(),
+                        name: attachment_name(&message.content, path),
+                    });
                 }
                 if widgets::menu_item(
                     ui,
@@ -9165,20 +9187,7 @@ fn content(
             caption,
             pages,
         } => {
-            let mut detail = Vec::new();
-            detail.extend(page_count(view.locale, *pages));
-            detail.push(crate::util::bytes(media.size));
-            attachment(
-                ui,
-                view,
-                message,
-                media,
-                Icon::FileText,
-                file_name,
-                &detail.join(" · "),
-                width,
-                actions,
-            );
+            document_card(ui, view, message, media, file_name, *pages, width, actions);
             caption.as_ref().and_then(|caption| {
                 rich_body(
                     ui,
@@ -12253,6 +12262,381 @@ fn attachment_name_width(card: f32) -> f32 {
     (card - 70.0).max(0.0)
 }
 
+const DOCUMENT_BAR_HEIGHT: f32 = 38.0;
+const DOCUMENT_PREVIEW_HEIGHT: f32 = 100.0;
+
+/// Extracts the uppercase file extension (e.g. `PDF`, `DOCX`, `MSI`) for the
+/// document card badge and metadata line.
+fn document_extension(file_name: &str) -> Option<String> {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())?;
+    Some(ext.to_ascii_uppercase())
+}
+
+/// Paints a WhatsApp-style document badge: a small page silhouette with a
+/// folded top-right corner and the uppercase extension inside. Falls back to
+/// `Icon::FileText` when the file has no extension.
+fn document_badge(ui: &mut egui::Ui, palette: &Palette, ext: Option<&str>) {
+    let (slot, _) = ui.allocate_exact_size(vec2(36.0, 42.0), Sense::hover());
+    let Some(ext) = ext else {
+        ui.painter()
+            .circle_filled(slot.center(), 18.0, palette.accent.gamma_multiply(0.25));
+        theme::paint_icon(ui, Icon::FileText, slot, 18.0, palette.accent);
+        return;
+    };
+    let fill = match ext {
+        "PDF" => egui::Color32::from_rgb(220, 68, 70),
+        "DOC" | "DOCX" | "RTF" | "ODT" => egui::Color32::from_rgb(47, 122, 214),
+        "XLS" | "XLSX" | "CSV" | "ODS" => egui::Color32::from_rgb(46, 160, 88),
+        "PPT" | "PPTX" | "ODP" => egui::Color32::from_rgb(218, 108, 46),
+        _ => palette.secondary,
+    };
+    let rect = slot.shrink2(vec2(2.0, 2.0));
+    let fold = 9.0;
+    let body = vec![
+        rect.left_top(),
+        pos2(rect.right() - fold, rect.top()),
+        pos2(rect.right(), rect.top() + fold),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    ui.painter()
+        .add(egui::Shape::convex_polygon(body, fill, egui::Stroke::NONE));
+    let corner = vec![
+        pos2(rect.right() - fold, rect.top()),
+        pos2(rect.right() - fold, rect.top() + fold),
+        pos2(rect.right(), rect.top() + fold),
+    ];
+    ui.painter().add(egui::Shape::convex_polygon(
+        corner,
+        egui::Color32::from_white_alpha(64),
+        egui::Stroke::NONE,
+    ));
+    let label: String = ext.chars().take(4).collect();
+    let font_size = if label.len() >= 4 { 8.5 } else { 10.0 };
+    ui.painter().text(
+        pos2(rect.center().x, rect.center().y + 5.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        theme::semibold(font_size),
+        egui::Color32::WHITE,
+    );
+}
+
+/// One centered accent button in a document card's bottom action bar.
+fn document_bar_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    rect: Rect,
+    id: egui::Id,
+    label: &str,
+) -> egui::Response {
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    theme::reveal_focus(&response);
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, palette.text.gamma_multiply(0.06));
+    }
+    theme::focus_outline(ui, response.id, rect.shrink(2.0), 4.0);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        theme::semibold(13.5),
+        palette.accent,
+    );
+    response
+}
+
+/// Draws a WhatsApp-style document card with an optional preview thumbnail,
+/// extension badge, metadata line, and a bottom action bar (`Download`,
+/// `Open` | `Save as…`, or `Save as…` only for non-openable files).
+#[allow(clippy::too_many_arguments)]
+fn document_card(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    media: &Media,
+    file_name: &str,
+    pages: Option<u32>,
+    width: f32,
+    actions: &mut Vec<Action>,
+) {
+    let palette = view.palette;
+    let card_width = width.max(0.0);
+    let inner_width = (card_width - 20.0).max(0.0);
+    let ext = document_extension(file_name);
+    let mut detail_parts = Vec::new();
+    detail_parts.extend(page_count(view.locale, pages));
+    if let Some(ext) = ext.as_deref() {
+        detail_parts.push(ext.to_owned());
+    }
+    detail_parts.push(crate::util::bytes(media.size));
+    let detail_text = match &media.state {
+        MediaState::Failed(error) => {
+            crate::i18n::gettext(view.locale, "{error}. Click to retry.").replace("{error}", error)
+        }
+        _ => detail_parts.join(" · "),
+    };
+    let name_width = (inner_width - 46.0).max(0.0);
+    let name = widgets::line(
+        ui,
+        file_name,
+        theme::medium(14.0),
+        palette.text,
+        name_width,
+        ATTACHMENT_NAME_ROWS,
+    );
+    let cut = name.galley.elided;
+    let rows = name.galley.rows.len().max(1) as f32;
+    let taller = name.size().y * (rows - 1.0) / rows;
+    let preview_bytes = message
+        .thumbnail
+        .as_deref()
+        .filter(|bytes| !bytes.is_empty());
+
+    let mut body_rect = Rect::NOTHING;
+    let mut manual_download = false;
+    let outer = Frame::new()
+        .fill(palette.window.gamma_multiply(0.35))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(card_width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            let upper_start = ui.cursor().min;
+            if let Some(bytes) = preview_bytes {
+                let (thumb_rect, _) = ui
+                    .allocate_exact_size(vec2(card_width, DOCUMENT_PREVIEW_HEIGHT), Sense::hover());
+                if ui.is_rect_visible(thumb_rect) {
+                    let uri = thumbnail_uri(ui.ctx(), &message.chat, &message.id, bytes);
+                    egui::Image::new(uri)
+                        .fit_to_exact_size(thumb_rect.size())
+                        .corner_radius(CornerRadius {
+                            nw: 8,
+                            ne: 8,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .paint_at(ui, thumb_rect);
+                }
+            }
+
+            Frame::new()
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(inner_width);
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_width, 46.0 + taller),
+                        Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            document_badge(ui, &palette, ext.as_deref());
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.set_width(name_width);
+                                let (_, rect) = ui.allocate_space(name.size());
+                                name.paint(ui, rect.min, palette.text);
+                                theme::text(
+                                    ui,
+                                    &detail_text,
+                                    theme::regular(12.0),
+                                    palette.secondary,
+                                );
+                            });
+                        },
+                    );
+                });
+            let upper_end = ui.min_rect().max;
+            body_rect =
+                Rect::from_min_max(upper_start, pos2(upper_start.x + card_width, upper_end.y));
+
+            // Divider between document info and bottom action bar.
+            let (line_rect, _) = ui.allocate_exact_size(vec2(card_width, 1.0), Sense::hover());
+            ui.painter()
+                .rect_filled(line_rect, CornerRadius::ZERO, palette.outline);
+
+            let (bar_rect, _) =
+                ui.allocate_exact_size(vec2(card_width, DOCUMENT_BAR_HEIGHT - 1.0), Sense::hover());
+            let base_id = ui.scope_id().with(("doc-bar", &message.id));
+            match &media.path {
+                Some(path) => {
+                    let save_name = attachment_name(&message.content, path);
+                    let openable = crate::safety::can_open_attachment(path);
+                    let save_label = crate::i18n::gettext(view.locale, "Save as…");
+                    if openable {
+                        let mid_x = bar_rect.center().x;
+                        let left_rect =
+                            Rect::from_min_max(bar_rect.min, pos2(mid_x - 0.5, bar_rect.max.y));
+                        let right_rect =
+                            Rect::from_min_max(pos2(mid_x + 0.5, bar_rect.min.y), bar_rect.max);
+                        let open_label = crate::i18n::gettext(view.locale, "Open");
+                        if document_bar_button(
+                            ui,
+                            &palette,
+                            left_rect,
+                            base_id.with("open"),
+                            &open_label,
+                        )
+                        .clicked()
+                        {
+                            actions.push(Action::OpenFile(path.clone()));
+                        }
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(
+                                pos2(mid_x - 0.5, bar_rect.top() + 8.0),
+                                pos2(mid_x + 0.5, bar_rect.bottom() - 8.0),
+                            ),
+                            CornerRadius::ZERO,
+                            palette.outline,
+                        );
+                        if document_bar_button(
+                            ui,
+                            &palette,
+                            right_rect,
+                            base_id.with("save-as"),
+                            &save_label,
+                        )
+                        .clicked()
+                        {
+                            actions.push(Action::SaveAttachmentAs {
+                                path: path.clone(),
+                                name: save_name,
+                            });
+                        }
+                    } else if document_bar_button(
+                        ui,
+                        &palette,
+                        bar_rect,
+                        base_id.with("save-as"),
+                        &save_label,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::SaveAttachmentAs {
+                            path: path.clone(),
+                            name: save_name,
+                        });
+                    }
+                }
+                None if matches!(media.state, MediaState::Downloading) => {
+                    let downloading = crate::i18n::gettext(view.locale, "Downloading…");
+                    let font = theme::medium(13.0);
+                    let galley = ui.painter().layout_no_wrap(
+                        downloading.into_owned(),
+                        font,
+                        palette.secondary,
+                    );
+                    let spinner = 14.0;
+                    let gap = 8.0;
+                    let total = spinner + gap + galley.size().x;
+                    let start_x = bar_rect.center().x - total * 0.5;
+                    let spinner_rect = Rect::from_center_size(
+                        pos2(start_x + spinner * 0.5, bar_rect.center().y),
+                        Vec2::splat(spinner),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(spinner_rect), |ui| {
+                        theme::progress(
+                            ui,
+                            spinner,
+                            download_fraction(view, message),
+                            palette.accent,
+                        );
+                    });
+                    ui.painter().galley(
+                        pos2(
+                            start_x + spinner + gap,
+                            bar_rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        palette.secondary,
+                    );
+                }
+                None => {
+                    let download_label = crate::i18n::gettext(view.locale, "Download");
+                    if document_bar_button(
+                        ui,
+                        &palette,
+                        bar_rect,
+                        base_id.with("download"),
+                        &download_label,
+                    )
+                    .clicked()
+                    {
+                        manual_download = true;
+                        actions.push(Action::Download {
+                            manual: true,
+                            card: None,
+                            chat: view.chat.id.clone(),
+                            message: message.id.clone(),
+                        });
+                    }
+                }
+            }
+        })
+        .response;
+
+    let auto = !manual_download
+        && ui.is_rect_visible(outer.rect)
+        && media.path.is_none()
+        && matches!(media.state, MediaState::Idle)
+        && auto_download_allowed(media, false, view.auto_download);
+    if auto {
+        actions.push(Action::Download {
+            manual: false,
+            card: None,
+            chat: view.chat.id.clone(),
+            message: message.id.clone(),
+        });
+    }
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            bubble_id(&view.chat.id, &message.id).with("card"),
+            outer.rect,
+        );
+    });
+    let response = ui
+        .interact(
+            body_rect,
+            ui.scope_id().with(("doc-body", &message.id)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = if cut {
+        response.on_hover_text(file_name)
+    } else {
+        response
+    };
+    if response.clicked() && !auto && !manual_download {
+        match &media.path {
+            Some(path) if crate::safety::can_open_attachment(path) => {
+                actions.push(Action::OpenFile(path.clone()));
+            }
+            Some(path) => actions.push(Action::SaveAttachmentAs {
+                path: path.clone(),
+                name: attachment_name(&message.content, path),
+            }),
+            None if !matches!(media.state, MediaState::Downloading) => {
+                actions.push(Action::Download {
+                    manual: true,
+                    card: None,
+                    chat: view.chat.id.clone(),
+                    message: message.id.clone(),
+                })
+            }
+            None => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attachment(
     ui: &mut egui::Ui,
@@ -14856,11 +15240,99 @@ END:VCARD"
         };
         let height = |name: &str| estimated_height(&document(name), 900.0, false, 0);
         let short = height("Notes.pdf");
-        assert_eq!(short, 40.0 + 70.0);
+        assert_eq!(short, 40.0 + 70.0 + DOCUMENT_BAR_HEIGHT);
         let start = "Winter 2027 price list, World of Toys ";
         let long = height(&start.repeat(2));
         assert_eq!(long, short + 19.0);
         assert_eq!(height(&start.repeat(20)), long);
+    }
+
+    #[test]
+    fn document_card_shows_actions_for_download_openable_and_non_openable_states() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("report.pdf");
+        let msi = dir.path().join("installer.msi");
+        std::fs::write(&pdf, b"pdf").unwrap();
+        std::fs::write(&msi, b"msi").unwrap();
+
+        let render = |path: Option<PathBuf>, file_name: &str| {
+            let mut labels = Vec::new();
+            with_still_view(|view| {
+                let msg = message(Content::Document {
+                    media: Media {
+                        mime: "application/octet-stream".into(),
+                        size: 1234,
+                        path,
+                        ..media(None, None)
+                    },
+                    file_name: file_name.into(),
+                    caption: None,
+                    pages: None,
+                });
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 220.0))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if let Content::Document {
+                            media,
+                            file_name,
+                            pages,
+                            ..
+                        } = &msg.content
+                        {
+                            document_card(
+                                ui,
+                                view,
+                                &msg,
+                                media,
+                                file_name,
+                                *pages,
+                                280.0,
+                                &mut actions,
+                            );
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+                labels = out
+                    .platform_output
+                    .accesskit_update
+                    .unwrap()
+                    .nodes
+                    .into_iter()
+                    .filter_map(|(_, node)| node.label().map(str::to_owned))
+                    .collect();
+            });
+            labels
+        };
+
+        let pending = render(None, "report.pdf");
+        assert!(pending.contains(&"Download".to_owned()), "got {pending:?}");
+        assert!(!pending.contains(&"Open".to_owned()), "got {pending:?}");
+
+        let openable = render(Some(pdf), "report.pdf");
+        assert!(openable.contains(&"Open".to_owned()), "got {openable:?}");
+        assert!(
+            openable.contains(&"Save as…".to_owned()),
+            "got {openable:?}"
+        );
+
+        let blocked = render(Some(msi), "installer.msi");
+        assert!(!blocked.contains(&"Open".to_owned()), "got {blocked:?}");
+        assert!(blocked.contains(&"Save as…".to_owned()), "got {blocked:?}");
+    }
+
+    #[test]
+    fn downloaded_document_menu_offers_both_save_and_save_as() {
+        let labels = message_menu_labels(crate::i18n::Locale::English);
+        assert!(labels.contains(&"Save".to_owned()));
+        assert!(labels.contains(&"Save as…".to_owned()));
     }
 
     #[test]

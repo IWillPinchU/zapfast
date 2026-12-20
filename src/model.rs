@@ -3291,6 +3291,11 @@ pub enum Action {
         include_media: bool,
     },
     CancelChatExport,
+    /// Saves a copy of an attachment directly into the Downloads folder.
+    SaveAttachment {
+        path: PathBuf,
+        name: String,
+    },
     SaveAttachmentAs {
         path: PathBuf,
         name: String,

@@ -357,6 +357,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::CancelEdit);
         } else if app.reply_to.is_some() {
             actions.push(Action::CancelReply);
+        } else if ctx.embed_viewports() && app.call_panel.is_some() {
+            actions.push(Action::CloseCallAddPeople);
         } else if ctx.embed_viewports() && app.call_fullscreen {
             // The window shrinks back first, and only then does the next Escape put the surface
             // aside. Neither one ends the call; only the hang-up button does that.

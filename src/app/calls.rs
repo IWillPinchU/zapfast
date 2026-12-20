@@ -35,6 +35,22 @@ pub struct CallPerson {
     pub video: bool,
 }
 
+/// Which side panel is open inside the call window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallSidePanel {
+    /// Group call roster: "In this call", "Invited" with Ring, and "Add people ›" for ad-hoc calls.
+    Participants,
+    /// Contact picker for inviting people into the active call.
+    AddPeople,
+}
+
+/// One contact that can be invited into the active call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallInviteCandidate {
+    pub id: ChatId,
+    pub name: String,
+}
+
 /// How long a call may stay placing with no word from its worker before the
 /// screen gives up on it. Placing waits on device checks, the camera (whose
 /// first use on macOS asks permission) and the peer's devices, so this is
@@ -103,6 +119,233 @@ impl App {
         }
     }
 
+    /// Clears the call side panel state (closed, empty search and selection).
+    pub(crate) fn reset_call_add_people(&mut self) {
+        self.call_panel = None;
+        self.call_add_people_search.clear();
+        self.call_add_people_selected.clear();
+    }
+
+    /// How many additional *new* people (not already listed on the call's
+    /// roster) can be invited into the current call. Disconnected roster
+    /// entries still occupy slots toward `MAX_CALL_PARTICIPANTS`, while
+    /// re-ringing them does not consume a new slot.
+    pub fn call_invite_limit(&self) -> usize {
+        let current = self.call.as_ref().map_or(0, |call| {
+            call.group
+                .as_ref()
+                .map_or(1, |group| group.participants.len())
+        });
+        crate::calls::MAX_CALL_PARTICIPANTS.saturating_sub(1 + current)
+    }
+
+    /// Whether `id` is already present in the active group call's roster as a
+    /// disconnected entry (re-ringing them does not consume a new roster slot).
+    pub fn is_disconnected_roster_member(&self, id: &str) -> bool {
+        self.call
+            .as_ref()
+            .and_then(|call| call.group.as_ref())
+            .is_some_and(|group| {
+                group
+                    .participants
+                    .iter()
+                    .any(|person| person.id == id && !person.joined)
+            })
+    }
+
+    /// How many currently selected invite candidates are *new* contacts (not
+    /// disconnected roster entries being re-rung).
+    pub fn selected_new_invite_count(&self) -> usize {
+        self.call_add_people_selected
+            .iter()
+            .filter(|id| !self.is_disconnected_roster_member(id))
+            .count()
+    }
+
+    /// Retains all selected disconnected roster members (re-rings do not take
+    /// new slots) and keeps at most `self.call_invite_limit()` new contacts.
+    fn cap_selected_invites(&self, ids: &mut Vec<String>) {
+        let limit = self.call_invite_limit();
+        let mut new_kept = 0usize;
+        ids.retain(|id| {
+            if self.is_disconnected_roster_member(id) {
+                true
+            } else if new_kept < limit {
+                new_kept += 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Contacts eligible to be invited into the active call, split into
+    /// `(frequently_contacted, all_contacts)`. Already-joined peers, self, and
+    /// locked chats are excluded.
+    pub fn call_invite_candidates(
+        &mut self,
+        needle: &str,
+    ) -> (Vec<CallInviteCandidate>, Vec<CallInviteCandidate>) {
+        let Some(call) = self.call.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        if self.call_is_private() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(group) = &call.group {
+            for person in &group.participants {
+                if person.joined {
+                    excluded.insert(person.id.clone());
+                }
+            }
+        } else {
+            excluded.insert(call.chat.clone());
+        }
+        let needle = crate::util::search_key(needle.trim());
+        self.with_call_account(|app| {
+            let chats_by_id: std::collections::HashMap<&str, &Chat> = app
+                .chats
+                .iter()
+                .map(|chat| (chat.id.as_str(), chat))
+                .collect();
+            let mut candidates: std::collections::HashMap<
+                String,
+                (CallInviteCandidate, Option<i64>),
+            > = std::collections::HashMap::new();
+            let eligible = |id: &str| -> bool {
+                crate::model::phone_of(id).is_some()
+                    && app.me.as_deref() != Some(id)
+                    && !excluded.contains(id)
+                    && !app.blocklist.contains(id)
+                    && !chats_by_id.get(id).is_some_and(|chat| chat.locked)
+            };
+            for (id, contact) in &app.contacts {
+                if !eligible(id) {
+                    continue;
+                }
+                let name = if let Some(chat) = chats_by_id.get(id.as_str()) {
+                    app.chat_title(chat)
+                } else {
+                    let saved = contact
+                        .full_name
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned);
+                    let called = contact
+                        .push_name
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .map(|name| format!("~{name}"));
+                    saved
+                        .or(called)
+                        .or_else(|| crate::model::phone_of(id).map(crate::util::phone))
+                        .unwrap_or_else(|| crate::i18n::gettext(app.locale, "Unknown").into_owned())
+                };
+                let matches = needle.is_empty()
+                    || crate::util::search_matches(&crate::util::search_key(&name), &needle)
+                    || crate::model::phone_of(id).is_some_and(|phone| phone.contains(&needle));
+                if matches {
+                    candidates.insert(
+                        id.clone(),
+                        (
+                            CallInviteCandidate {
+                                id: id.clone(),
+                                name,
+                            },
+                            None,
+                        ),
+                    );
+                }
+            }
+            for chat in &app.chats {
+                if chat.kind != crate::model::ChatKind::Direct || !eligible(&chat.id) {
+                    continue;
+                }
+                let name = app.chat_title(chat);
+                let matches = needle.is_empty()
+                    || crate::util::search_matches(&crate::util::search_key(&name), &needle)
+                    || crate::model::phone_of(&chat.id)
+                        .is_some_and(|phone| phone.contains(&needle));
+                if !matches {
+                    continue;
+                }
+                let timestamp = chat.last_activity;
+                candidates
+                    .entry(chat.id.clone())
+                    .and_modify(|(_, ts)| *ts = Some(timestamp))
+                    .or_insert_with(|| {
+                        (
+                            CallInviteCandidate {
+                                id: chat.id.clone(),
+                                name,
+                            },
+                            Some(timestamp),
+                        )
+                    });
+            }
+            let (frequent, all) = if needle.is_empty() {
+                let mut recent: Vec<_> = candidates
+                    .iter()
+                    .filter_map(|(id, (_, ts))| ts.map(|timestamp| (id.clone(), timestamp)))
+                    .collect();
+                recent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                recent.truncate(5);
+                let frequent_ids: std::collections::HashSet<String> =
+                    recent.iter().map(|(id, _)| id.clone()).collect();
+                let frequent: Vec<CallInviteCandidate> = recent
+                    .into_iter()
+                    .filter_map(|(id, _)| candidates.remove(&id).map(|(c, _)| c))
+                    .collect();
+                let mut all: Vec<CallInviteCandidate> = candidates
+                    .into_values()
+                    .filter(|(c, _)| !frequent_ids.contains(c.id.as_str()))
+                    .map(|(c, _)| c)
+                    .collect();
+                all.sort_by_key(|c| (crate::util::search_key(&c.name), c.id.clone()));
+                (frequent, all)
+            } else {
+                let mut all: Vec<CallInviteCandidate> =
+                    candidates.into_values().map(|(c, _)| c).collect();
+                all.sort_by_key(|c| (crate::util::search_key(&c.name), c.id.clone()));
+                (Vec::new(), all)
+            };
+            (frequent, all)
+        })
+    }
+
+    /// Fetches a contact's avatar on the active call's account, called only for
+    /// visible rows in the Add people picker so unopened rows never trigger
+    /// profile picture downloads.
+    pub fn call_invite_avatar(&mut self, id: &str) -> Option<std::path::PathBuf> {
+        self.with_call_account(|app| app.avatar(id))
+    }
+
+    /// Resolves a contact's display name on the active call's account (used for
+    /// selected invite chips when filtered out by the search query).
+    pub fn call_invite_name(&mut self, id: &str) -> String {
+        self.with_call_account(|app| app.display_name(id))
+    }
+
+    /// Removes any selected invite candidate that became locked or blocked on
+    /// the active call's account so it never renders as a chip or loads an avatar.
+    pub fn prune_call_invite_selection(&mut self) {
+        if self.call_add_people_selected.is_empty() {
+            return;
+        }
+        let mut selected = std::mem::take(&mut self.call_add_people_selected);
+        self.with_call_account(|app| {
+            let locked: std::collections::HashSet<&str> = app
+                .chats
+                .iter()
+                .filter(|chat| chat.locked)
+                .map(|chat| chat.id.as_str())
+                .collect();
+            selected.retain(|id| !locked.contains(id.as_str()) && !app.blocklist.contains(id));
+        });
+        self.call_add_people_selected = selected;
+    }
+
     /// Clears a finished call snapshot immediately (e.g. when closing the call
     /// window during its farewell).
     pub(crate) fn clear_finished_call(&mut self) {
@@ -112,6 +355,7 @@ impl App {
         self.call_placed = None;
         self.call_rings = None;
         self.call_window_pinned = false;
+        self.reset_call_add_people();
         self.drop_call_frames();
         self.sync_call_tone();
     }
@@ -461,8 +705,30 @@ impl App {
             .retain(|member, _| sending.contains(&member.as_str()));
         self.call_member_textures
             .retain(|member, _| sending.contains(&member.as_str()));
+        let prev_generation = self.call.as_ref().map(|current| current.generation);
+        let next_generation = update.generation;
+        let next_connected = update.phase.is_connected();
         self.call = Some(update);
         self.call_account = Some(account);
+        if prev_generation != Some(next_generation) || !next_connected || self.call_is_private() {
+            self.reset_call_add_people();
+        } else if !self.call_add_people_selected.is_empty() {
+            // Drop anyone who joined while the picker was open.
+            let joined: std::collections::HashSet<&str> = self
+                .call
+                .as_ref()
+                .and_then(|call| call.group.as_ref())
+                .into_iter()
+                .flat_map(|group| group.participants.iter())
+                .filter(|person| person.joined)
+                .map(|person| person.id.as_str())
+                .collect();
+            self.call_add_people_selected
+                .retain(|id| !joined.contains(id.as_str()));
+            let mut selected = std::mem::take(&mut self.call_add_people_selected);
+            self.cap_selected_invites(&mut selected);
+            self.call_add_people_selected = selected;
+        }
         if finished {
             if !was_live && self.call_surface_until.is_none() {
                 // Nothing was drawn for this call, so there is nothing to
@@ -578,6 +844,7 @@ impl App {
         self.call_placed = None;
         self.call_rings = None;
         self.call_window_pinned = false;
+        self.reset_call_add_people();
         self.drop_call_frames();
         self.sync_call_tone();
         self.request_call_repaint();
@@ -857,6 +1124,7 @@ impl App {
             Action::LeaveCallSurface => {
                 self.call_surface_hidden = true;
                 self.call_window_pinned = true;
+                self.reset_call_add_people();
                 if self.call_fullscreen {
                     self.set_call_fullscreen(ctx, false);
                 }
@@ -888,6 +1156,87 @@ impl App {
                     self.clear_finished_call();
                     self.request_call_repaint();
                 }
+            }
+            Action::ToggleCallAddPeople => {
+                let allowed = crate::calls::group_calls_enabled()
+                    && !self.call_is_private()
+                    && self
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| call.phase.is_connected());
+                if allowed && self.call_panel.is_none() {
+                    self.call_panel = Some(
+                        if self.call.as_ref().is_some_and(|call| call.group.is_some()) {
+                            CallSidePanel::Participants
+                        } else {
+                            CallSidePanel::AddPeople
+                        },
+                    );
+                } else {
+                    self.reset_call_add_people();
+                }
+            }
+            Action::OpenCallAddPeople => {
+                let allowed = crate::calls::group_calls_enabled()
+                    && !self.call_is_private()
+                    && self
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| call.phase.is_connected());
+                if allowed {
+                    self.call_panel = Some(CallSidePanel::AddPeople);
+                }
+            }
+            Action::OpenCallParticipants => {
+                let allowed = crate::calls::group_calls_enabled()
+                    && !self.call_is_private()
+                    && self
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| call.phase.is_connected() && call.group.is_some());
+                if allowed {
+                    self.call_panel = Some(CallSidePanel::Participants);
+                    self.call_add_people_search.clear();
+                    self.call_add_people_selected.clear();
+                }
+            }
+            Action::CloseCallAddPeople => self.reset_call_add_people(),
+            Action::ToggleCallInviteCandidate(id) => {
+                if let Some(pos) = self
+                    .call_add_people_selected
+                    .iter()
+                    .position(|selected| selected == &id)
+                {
+                    self.call_add_people_selected.remove(pos);
+                } else if self.is_disconnected_roster_member(&id)
+                    || self.selected_new_invite_count() < self.call_invite_limit()
+                {
+                    self.call_add_people_selected.push(id);
+                }
+            }
+            Action::InviteToCall(mut chats) => {
+                let allowed = crate::calls::group_calls_enabled()
+                    && !self.call_is_private()
+                    && self
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| call.phase.is_connected());
+                if allowed {
+                    self.with_call_account(|app| {
+                        let locked: std::collections::HashSet<&str> = app
+                            .chats
+                            .iter()
+                            .filter(|chat| chat.locked)
+                            .map(|chat| chat.id.as_str())
+                            .collect();
+                        chats.retain(|id| !locked.contains(id.as_str()));
+                    });
+                    self.cap_selected_invites(&mut chats);
+                    if !chats.is_empty() {
+                        self.send_call_command(Command::InviteToCall { chats });
+                    }
+                }
+                self.reset_call_add_people();
             }
             Action::UpdateCallGeometry { compact, size, pos } => {
                 if compact {
@@ -2282,5 +2631,309 @@ mod tests {
                 .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::CancelClose)),
             "stale close must cancel instead of declining replacement call"
         );
+    }
+
+    #[test]
+    fn add_people_filters_candidates_and_respects_call_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(dir.path());
+        let _second = second_account(&mut app);
+        let ctx = egui::Context::default();
+        app.accounts[0].chats.clear();
+        app.accounts[0].me = Some("15550000000@s.whatsapp.net".into());
+        app.accounts[0].contacts.insert(
+            "15550000000@s.whatsapp.net".into(),
+            crate::model::Contact {
+                id: "15550000000@s.whatsapp.net".into(),
+                full_name: Some("Self".into()),
+                ..Default::default()
+            },
+        );
+        for (id, name, ts, locked) in [
+            ("15550000001@s.whatsapp.net", "Peer", 500, false),
+            ("15550000002@s.whatsapp.net", "Alice", 400, false),
+            ("15550000003@s.whatsapp.net", "Bob", 300, false),
+            ("15550000004@s.whatsapp.net", "Secret", 200, true),
+            ("15550000005@s.whatsapp.net", "Blocked", 150, false),
+        ] {
+            let mut chat = Chat::new(id.into(), name.into());
+            chat.last_activity = ts;
+            chat.locked = locked;
+            app.accounts[0].chats.push(chat);
+        }
+        app.accounts[0].blocklist.ids = Some(["15550000005@s.whatsapp.net".to_owned()].into());
+        // Account 2 contact must not leak into Account 1's call picker.
+        app.accounts[1].contacts.insert(
+            "15559999999@s.whatsapp.net".into(),
+            crate::model::Contact {
+                id: "15559999999@s.whatsapp.net".into(),
+                full_name: Some("Other Account".into()),
+                ..Default::default()
+            },
+        );
+
+        let mut active = CallUpdate::placing(10, "15550000001@s.whatsapp.net".into(), false);
+        active.phase = CallPhase::Active;
+        app.handle_call_update(active);
+
+        let (frequent, all) = app.call_invite_candidates("");
+        let ids: Vec<&str> = frequent
+            .iter()
+            .chain(all.iter())
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["15550000002@s.whatsapp.net", "15550000003@s.whatsapp.net"],
+            "self, active peer, locked chat, and other account contacts must be excluded"
+        );
+        assert_eq!(app.call_invite_limit(), 30);
+
+        let (search_freq, search_all) = app.call_invite_candidates("ali");
+        assert!(search_freq.is_empty());
+        assert_eq!(search_all.len(), 1);
+        assert_eq!(search_all[0].name, "Alice");
+
+        app.apply(Action::ToggleCallAddPeople, &ctx);
+        assert_eq!(app.call_panel, Some(CallSidePanel::AddPeople));
+        app.apply(
+            Action::ToggleCallInviteCandidate("15550000002@s.whatsapp.net".into()),
+            &ctx,
+        );
+        assert_eq!(
+            app.call_add_people_selected,
+            vec!["15550000002@s.whatsapp.net".to_owned()]
+        );
+
+        app.apply(
+            Action::InviteToCall(app.call_add_people_selected.clone()),
+            &ctx,
+        );
+        assert_eq!(app.call_panel, None);
+        assert!(app.call_add_people_selected.is_empty());
+        assert!(sent(&mut commands).iter().any(|cmd| matches!(
+            cmd,
+            Command::InviteToCall { chats }
+                if chats == &vec!["15550000002@s.whatsapp.net".to_owned()]
+        )));
+    }
+
+    #[test]
+    fn add_people_truncates_selection_when_capacity_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(dir.path());
+        let ctx = egui::Context::default();
+        let participant = |i: usize| crate::calls::Participant {
+            id: format!("1555000{i:04}@s.whatsapp.net"),
+            joined: true,
+            video: false,
+        };
+        let mut call = CallUpdate::placing(11, "120363000000000001@g.us".into(), false);
+        call.phase = CallPhase::Active;
+        call.group = Some(crate::calls::GroupCall {
+            participants: (1..=28).map(participant).collect(),
+            ..crate::calls::GroupCall::default()
+        });
+        app.handle_call_update(call.clone());
+        assert_eq!(app.call_invite_limit(), 3);
+
+        app.apply(Action::ToggleCallAddPeople, &ctx);
+        for id in [
+            "15550009001@s.whatsapp.net",
+            "15550009002@s.whatsapp.net",
+            "15550009003@s.whatsapp.net",
+        ] {
+            app.apply(Action::ToggleCallInviteCandidate(id.into()), &ctx);
+        }
+        assert_eq!(app.call_add_people_selected.len(), 3);
+
+        // One more person joins, shrinking remaining capacity from 3 to 2.
+        call.group
+            .as_mut()
+            .unwrap()
+            .participants
+            .push(participant(29));
+        app.handle_call_update(call);
+        assert_eq!(app.call_invite_limit(), 2);
+        assert_eq!(app.call_add_people_selected.len(), 2);
+
+        app.apply(
+            Action::InviteToCall(vec![
+                "15550009001@s.whatsapp.net".into(),
+                "15550009002@s.whatsapp.net".into(),
+                "15550009003@s.whatsapp.net".into(),
+            ]),
+            &ctx,
+        );
+        assert!(sent(&mut commands).iter().any(|cmd| matches!(
+            cmd,
+            Command::InviteToCall { chats } if chats.len() == 2
+        )));
+    }
+
+    #[test]
+    fn add_people_sorts_ties_deterministically_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _commands) = app(dir.path());
+        app.accounts[0].chats.clear();
+        for (id, name, ts) in [
+            ("15550000012@s.whatsapp.net", "Sam", 500),
+            ("15550000010@s.whatsapp.net", "Sam", 500),
+            ("15550000011@s.whatsapp.net", "Sam", 500),
+            ("15550000022@s.whatsapp.net", "Alex", 100),
+            ("15550000020@s.whatsapp.net", "Alex", 100),
+            ("15550000021@s.whatsapp.net", "Alex", 100),
+            ("15550000032@s.whatsapp.net", "Jordan", 50),
+            ("15550000030@s.whatsapp.net", "Jordan", 50),
+        ] {
+            let mut chat = Chat::new(id.into(), name.into());
+            chat.last_activity = ts;
+            app.accounts[0].chats.push(chat);
+        }
+        let mut active = CallUpdate::placing(12, "15550000001@s.whatsapp.net".into(), false);
+        active.phase = CallPhase::Active;
+        app.handle_call_update(active);
+
+        let (frequent, all) = app.call_invite_candidates("");
+        let frequent_ids: Vec<&str> = frequent.iter().map(|c| c.id.as_str()).collect();
+        let all_ids: Vec<&str> = all.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            frequent_ids,
+            vec![
+                "15550000010@s.whatsapp.net",
+                "15550000011@s.whatsapp.net",
+                "15550000012@s.whatsapp.net",
+                "15550000020@s.whatsapp.net",
+                "15550000021@s.whatsapp.net",
+            ]
+        );
+        assert_eq!(
+            all_ids,
+            vec![
+                "15550000022@s.whatsapp.net",
+                "15550000030@s.whatsapp.net",
+                "15550000032@s.whatsapp.net",
+            ]
+        );
+
+        let (search_freq, search_all) = app.call_invite_candidates("sam");
+        assert!(search_freq.is_empty());
+        let search_ids: Vec<&str> = search_all.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            search_ids,
+            vec![
+                "15550000010@s.whatsapp.net",
+                "15550000011@s.whatsapp.net",
+                "15550000012@s.whatsapp.net",
+            ]
+        );
+    }
+
+    #[test]
+    fn add_people_filters_chats_locked_after_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(dir.path());
+        let ctx = egui::Context::default();
+        app.accounts[0].chats.clear();
+        for (id, name) in [
+            ("15550000002@s.whatsapp.net", "Alice"),
+            ("15550000003@s.whatsapp.net", "Bob"),
+        ] {
+            app.accounts[0]
+                .chats
+                .push(Chat::new(id.into(), name.into()));
+        }
+        let mut active = CallUpdate::placing(13, "15550000001@s.whatsapp.net".into(), false);
+        active.phase = CallPhase::Active;
+        app.handle_call_update(active);
+
+        app.apply(Action::ToggleCallAddPeople, &ctx);
+        app.apply(
+            Action::ToggleCallInviteCandidate("15550000002@s.whatsapp.net".into()),
+            &ctx,
+        );
+        app.apply(
+            Action::ToggleCallInviteCandidate("15550000003@s.whatsapp.net".into()),
+            &ctx,
+        );
+        // Lock Alice after selection, before submitting.
+        app.accounts[0]
+            .chats
+            .iter_mut()
+            .find(|c| c.id == "15550000002@s.whatsapp.net")
+            .unwrap()
+            .locked = true;
+
+        app.apply(
+            Action::InviteToCall(app.call_add_people_selected.clone()),
+            &ctx,
+        );
+        assert!(sent(&mut commands).iter().any(|cmd| matches!(
+            cmd,
+            Command::InviteToCall { chats }
+                if chats == &vec!["15550000003@s.whatsapp.net".to_owned()]
+        )));
+    }
+
+    #[test]
+    fn disconnected_roster_entries_count_against_new_invite_limit_but_can_re_ring() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(dir.path());
+        let ctx = egui::Context::default();
+        let mut participants: Vec<crate::calls::Participant> = (1..=30)
+            .map(|i| crate::calls::Participant {
+                id: format!("1555000{i:04}@s.whatsapp.net"),
+                joined: i == 1,
+                video: false,
+            })
+            .collect();
+        let disconnected_id = "15550000002@s.whatsapp.net".to_owned();
+        let mut call = CallUpdate::placing(14, "120363000000000001@g.us".into(), false);
+        call.phase = CallPhase::Active;
+        call.group = Some(crate::calls::GroupCall {
+            participants: participants.clone(),
+            ..crate::calls::GroupCall::default()
+        });
+        app.handle_call_update(call.clone());
+        // 1 self + 1 joined + 29 disconnected = 31 entries -> 1 new slot left.
+        assert_eq!(app.call_invite_limit(), 1);
+
+        // One more disconnected entry fills the 32-entry roster -> 0 new slots.
+        participants.push(crate::calls::Participant {
+            id: "15550000031@s.whatsapp.net".into(),
+            joined: false,
+            video: false,
+        });
+        call.group.as_mut().unwrap().participants = participants;
+        app.handle_call_update(call);
+        assert_eq!(app.call_invite_limit(), 0);
+
+        app.apply(Action::ToggleCallAddPeople, &ctx);
+        // New contact cannot be selected when roster is full.
+        app.apply(
+            Action::ToggleCallInviteCandidate("15550009999@s.whatsapp.net".into()),
+            &ctx,
+        );
+        assert!(app.call_add_people_selected.is_empty());
+
+        // Disconnected roster entry can still be selected for re-ringing.
+        app.apply(
+            Action::ToggleCallInviteCandidate(disconnected_id.clone()),
+            &ctx,
+        );
+        assert_eq!(app.call_add_people_selected, vec![disconnected_id.clone()]);
+        assert_eq!(app.selected_new_invite_count(), 0);
+
+        app.apply(
+            Action::InviteToCall(vec![
+                "15550009999@s.whatsapp.net".into(),
+                disconnected_id.clone(),
+            ]),
+            &ctx,
+        );
+        assert!(sent(&mut commands).iter().any(|cmd| matches!(
+            cmd,
+            Command::InviteToCall { chats } if chats == &vec![disconnected_id.clone()]
+        )));
     }
 }

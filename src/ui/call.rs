@@ -349,7 +349,52 @@ fn full_contents(app: &mut App, ui: &mut egui::Ui, screen: Rect, embedded: bool)
             Rect::from_min_size(screen.min, vec2(screen.width(), theme::TOP_BAR_HEIGHT)),
         );
     }
-    let inner = screen.shrink(PADDING);
+    let active_panel = if crate::calls::group_calls_enabled()
+        && call.phase.is_connected()
+        && !app.call_is_private()
+    {
+        app.call_panel
+    } else {
+        None
+    };
+    let show_panel = active_panel.is_some();
+    // On narrow windows (down to CALL_WINDOW_MIN = 420pt), stack the panel
+    // above the full-width bottom control bar so all 5 controls stay visible.
+    if let Some(panel) = active_panel
+        && screen.width() < 600.0
+    {
+        let controls_band = CONTROL + PADDING * 1.5;
+        let panel_rect = Rect::from_min_max(
+            screen.min,
+            egui::pos2(screen.right(), screen.bottom() - controls_band),
+        );
+        call_side_panel(
+            ui, app, &call, &peer, &people, &palette, panel, panel_rect, embedded, true,
+        );
+        bottom_row(ui, screen.shrink(PADDING), CONTROL, |ui| {
+            controls(ui, app, &call, &palette)
+        });
+        if !embedded {
+            super::window_chrome_over(app, ui, false);
+        }
+        return;
+    }
+    let (stage_screen, panel_rect) = if show_panel {
+        let panel_width = (screen.width() * 0.36)
+            .clamp(240.0, 300.0)
+            .min(screen.width());
+        let split = screen.right() - panel_width;
+        (
+            Rect::from_min_max(screen.min, egui::pos2(split, screen.bottom())),
+            Some(Rect::from_min_max(
+                egui::pos2(split, screen.top()),
+                screen.max,
+            )),
+        )
+    } else {
+        (screen, None)
+    };
+    let inner = stage_screen.shrink(PADDING);
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
         let picture = picture.as_deref();
         let who = Who {
@@ -367,8 +412,632 @@ fn full_contents(app: &mut App, ui: &mut egui::Ui, screen: Rect, embedded: bool)
             live(ui, app, &call, &peer, picture, &palette, inner);
         }
     });
+    if let (Some(panel), Some(panel_rect)) = (active_panel, panel_rect) {
+        call_side_panel(
+            ui, app, &call, &peer, &people, &palette, panel, panel_rect, embedded, false,
+        );
+    }
     if !embedded {
-        super::window_chrome_over(app, ui, backdrop == Color32::BLACK);
+        super::window_chrome_over(app, ui, backdrop == Color32::BLACK && !show_panel);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_side_panel(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    peer: &str,
+    people: &[CallPerson],
+    palette: &Palette,
+    panel: crate::app::CallSidePanel,
+    rect: Rect,
+    embedded: bool,
+    stacked: bool,
+) {
+    ui.painter().rect_filled(rect, 0.0, palette.surface);
+    if stacked {
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom(),
+            egui::Stroke::new(1.0, palette.outline),
+        );
+    } else {
+        ui.painter().vline(
+            rect.left(),
+            rect.y_range(),
+            egui::Stroke::new(1.0, palette.outline),
+        );
+    }
+    let top_inset = if !embedded && app.settings.custom_titlebar {
+        theme::TOP_BAR_HEIGHT
+    } else {
+        0.0
+    };
+    let body = rect
+        .shrink2(vec2(14.0, 12.0))
+        .with_min_y(rect.top() + top_inset + 12.0);
+    match panel {
+        crate::app::CallSidePanel::Participants => {
+            participants_panel(ui, app, call, peer, people, palette, body);
+        }
+        crate::app::CallSidePanel::AddPeople => {
+            add_people_panel(ui, app, call, palette, body);
+        }
+    }
+}
+
+/// Group call Participants panel: avatar, call title, connected count,
+/// "Add people ›" (for ad-hoc group calls promoted from 1:1), "In this call",
+/// and "Invited" with one-click Ring buttons.
+#[allow(clippy::too_many_arguments)]
+fn participants_panel(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    peer: &str,
+    people: &[CallPerson],
+    palette: &Palette,
+    body: Rect,
+) {
+    let locale = app.locale;
+    let bound_group = call.chat.ends_with("@g.us");
+    let joined: Vec<&CallPerson> = people.iter().filter(|person| person.joined).collect();
+    let invited: Vec<&CallPerson> = people.iter().filter(|person| !person.joined).collect();
+    let connected = 1 + joined.len() as u32;
+    let group_picture = if bound_group { app.call_avatar() } else { None };
+    let title = if bound_group {
+        peer.to_owned()
+    } else if call.video {
+        gettext(locale, "Group video call").into_owned()
+    } else {
+        gettext(locale, "Group voice call").into_owned()
+    };
+
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(body)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_width(body.width());
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = gettext(locale, "Close");
+                    if theme::icon_button(
+                        ui,
+                        Icon::X,
+                        16.0,
+                        palette.secondary,
+                        palette.text,
+                        &close,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::CloseCallAddPeople);
+                    }
+                });
+            });
+            ui.vertical_centered(|ui| {
+                let (avatar_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(56.0), egui::Sense::hover());
+                if let Some(path) = group_picture.as_deref() {
+                    widgets::paint_avatar(ui, palette, avatar_rect, &title, &call.chat, Some(path));
+                } else {
+                    ui.painter()
+                        .circle_filled(avatar_rect.center(), 28.0, palette.surface_hover);
+                    theme::paint_icon(ui, Icon::Users, avatar_rect, 24.0, palette.secondary);
+                }
+                ui.add_space(8.0);
+                theme::text(ui, &title, theme::bold(15.5), palette.text);
+                ui.add_space(2.0);
+                let count_label = crate::i18n::ngettext(
+                    locale,
+                    "{count} connected",
+                    "{count} connected",
+                    connected,
+                )
+                .replace("{count}", &connected.to_string());
+                theme::text(ui, count_label, theme::regular(12.5), palette.secondary);
+            });
+            ui.add_space(12.0);
+            let (line_rect, _) =
+                ui.allocate_exact_size(vec2(body.width(), 1.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(line_rect, egui::CornerRadius::ZERO, palette.outline);
+            ui.add_space(8.0);
+
+            if !bound_group {
+                let row_label = gettext(locale, "Add people");
+                let (row_rect, row_resp) =
+                    ui.allocate_exact_size(vec2(body.width(), 44.0), egui::Sense::click());
+                let row_resp = row_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                theme::reveal_focus(&row_resp);
+                row_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, row_label.as_ref())
+                });
+                if ui.is_rect_visible(row_rect) {
+                    if row_resp.hovered() || row_resp.has_focus() {
+                        widgets::dialog_row_highlight(ui, row_rect, palette.surface_hover);
+                    }
+                    theme::focus_outline(ui, row_resp.id, row_rect, 8.0);
+                    let icon_rect = Rect::from_center_size(
+                        egui::pos2(row_rect.left() + 20.0, row_rect.center().y),
+                        Vec2::splat(32.0),
+                    );
+                    ui.painter()
+                        .circle_filled(icon_rect.center(), 16.0, palette.surface_active);
+                    theme::paint_icon(ui, Icon::UserPlus, icon_rect, 16.0, palette.text);
+                    ui.painter().text(
+                        egui::pos2(row_rect.left() + 46.0, row_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        row_label.as_ref(),
+                        theme::medium(13.5),
+                        palette.text,
+                    );
+                    let chevron = Rect::from_center_size(
+                        egui::pos2(row_rect.right() - 12.0, row_rect.center().y),
+                        Vec2::splat(16.0),
+                    );
+                    theme::paint_icon(ui, Icon::ChevronRight, chevron, 16.0, palette.secondary);
+                }
+                if row_resp.clicked() {
+                    app.actions.push(Action::OpenCallAddPeople);
+                }
+                ui.add_space(8.0);
+            }
+
+            let list_height = ui.available_height().max(48.0);
+            egui::ScrollArea::vertical()
+                .id_salt("call-participants-list")
+                .max_height(list_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if !joined.is_empty() {
+                        theme::text(
+                            ui,
+                            gettext(locale, "In this call"),
+                            theme::semibold(12.0),
+                            palette.secondary,
+                        );
+                        ui.add_space(4.0);
+                        for person in &joined {
+                            participant_row(ui, app, palette, person, false);
+                        }
+                        ui.add_space(10.0);
+                    }
+                    if !invited.is_empty() {
+                        theme::text(
+                            ui,
+                            gettext(locale, "Invited"),
+                            theme::semibold(12.0),
+                            palette.secondary,
+                        );
+                        ui.add_space(4.0);
+                        for person in &invited {
+                            participant_row(ui, app, palette, person, true);
+                        }
+                    }
+                });
+        },
+    );
+}
+
+fn participant_row(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    palette: &Palette,
+    person: &CallPerson,
+    show_ring: bool,
+) {
+    let row_width = ui.available_width();
+    let row_height = 44.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(row_width, row_height), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let avatar = Rect::from_center_size(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        Vec2::splat(32.0),
+    );
+    widgets::paint_avatar(
+        ui,
+        palette,
+        avatar,
+        &person.name,
+        &person.id,
+        person.picture.as_deref(),
+    );
+    let ring_reserve = if show_ring { 68.0 } else { 0.0 };
+    let text_width = (row_width - 44.0 - ring_reserve).max(20.0);
+    let line = widgets::line(
+        ui,
+        &person.name,
+        theme::medium(13.5),
+        palette.text,
+        text_width,
+        1,
+    );
+    line.paint(
+        ui,
+        egui::pos2(rect.left() + 44.0, rect.center().y - line.size().y / 2.0),
+        palette.text,
+    );
+    if show_ring {
+        let ring_label = gettext(app.locale, "Ring");
+        let btn_rect = Rect::from_min_max(
+            egui::pos2(rect.right() - 62.0, rect.center().y - 14.0),
+            egui::pos2(rect.right() - 2.0, rect.center().y + 14.0),
+        );
+        let resp = ui
+            .interact(
+                btn_rect,
+                ui.scope_id().with(("ring", &person.id)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        theme::reveal_focus(&resp);
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, ring_label.as_ref())
+        });
+        let fill = if resp.hovered() || resp.has_focus() {
+            palette.text
+        } else {
+            palette.surface_active
+        };
+        let fg = if resp.hovered() || resp.has_focus() {
+            palette.window
+        } else {
+            palette.text
+        };
+        ui.painter()
+            .rect_filled(btn_rect, egui::CornerRadius::same(14), fill);
+        theme::focus_outline(ui, resp.id, btn_rect, 14.0);
+        ui.painter().text(
+            btn_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            ring_label.as_ref(),
+            theme::medium(12.5),
+            fg,
+        );
+        if resp.clicked() {
+            app.actions
+                .push(Action::InviteToCall(vec![person.id.clone()]));
+        }
+    }
+}
+
+/// Contact picker panel for inviting people into the active call.
+fn add_people_panel(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    palette: &Palette,
+    body: Rect,
+) {
+    app.prune_call_invite_selection();
+    let locale = app.locale;
+    let limit = app.call_invite_limit();
+    let new_selected = app.selected_new_invite_count();
+    let (frequent, all) = app.call_invite_candidates(&app.call_add_people_search.clone());
+    let selected = app.call_add_people_selected.clone();
+    let has_group = call.group.is_some();
+    let candidate_names: std::collections::HashMap<&str, &str> = frequent
+        .iter()
+        .chain(all.iter())
+        .map(|candidate| (candidate.id.as_str(), candidate.name.as_str()))
+        .collect();
+    let selected_labels: Vec<(String, String)> = selected
+        .iter()
+        .map(|id| {
+            let name = candidate_names
+                .get(id.as_str())
+                .map(|name| (*name).to_owned())
+                .unwrap_or_else(|| app.call_invite_name(id));
+            (id.clone(), name)
+        })
+        .collect();
+
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(body)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_width(body.width());
+            ui.horizontal(|ui| {
+                if has_group {
+                    let back = gettext(locale, "Back");
+                    if theme::icon_button(
+                        ui,
+                        Icon::ArrowLeft,
+                        16.0,
+                        palette.secondary,
+                        palette.text,
+                        &back,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::OpenCallParticipants);
+                    }
+                }
+                theme::text(
+                    ui,
+                    gettext(locale, "Add people"),
+                    theme::bold(16.0),
+                    palette.text,
+                );
+                ui.add_space(6.0);
+                theme::text(
+                    ui,
+                    format!("{new_selected}/{limit}"),
+                    theme::medium(12.5),
+                    palette.secondary,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = gettext(locale, "Close");
+                    if theme::icon_button(
+                        ui,
+                        Icon::X,
+                        16.0,
+                        palette.secondary,
+                        palette.text,
+                        &close,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::CloseCallAddPeople);
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            let hint = gettext(locale, "Search");
+            let search = widgets::search_field(
+                ui,
+                locale,
+                palette,
+                egui::Id::unique("call-add-people-search"),
+                &mut app.call_add_people_search,
+                &hint,
+                body.width(),
+            );
+            theme::reveal_focus_in(ui, &search);
+            if !selected_labels.is_empty() {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("call-add-people-chips")
+                    .max_height(64.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            let max_name_width = (body.width() - 46.0).max(20.0);
+                            for (id, name) in &selected_labels {
+                                let name_line = widgets::line(
+                                    ui,
+                                    name,
+                                    theme::medium(12.0),
+                                    palette.on_accent,
+                                    max_name_width,
+                                    1,
+                                );
+                                let chip_width = (name_line.size().x + 46.0).min(body.width());
+                                let (chip_rect, chip_resp) = ui.allocate_exact_size(
+                                    vec2(chip_width, 26.0),
+                                    egui::Sense::click(),
+                                );
+                                let chip_resp =
+                                    chip_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                theme::reveal_focus(&chip_resp);
+                                chip_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        true,
+                                        name.as_str(),
+                                    )
+                                });
+                                if ui.is_rect_visible(chip_rect) {
+                                    let bg = if chip_resp.hovered() || chip_resp.has_focus() {
+                                        palette.accent_hover
+                                    } else {
+                                        palette.accent
+                                    };
+                                    ui.painter().rect_filled(
+                                        chip_rect,
+                                        egui::CornerRadius::same(13),
+                                        bg,
+                                    );
+                                    theme::focus_outline(ui, chip_resp.id, chip_rect, 13.0);
+                                    let pic = app.call_invite_avatar(id);
+                                    let av = Rect::from_center_size(
+                                        egui::pos2(chip_rect.left() + 13.0, chip_rect.center().y),
+                                        Vec2::splat(20.0),
+                                    );
+                                    widgets::paint_avatar(
+                                        ui,
+                                        palette,
+                                        av,
+                                        name,
+                                        id,
+                                        pic.as_deref(),
+                                    );
+                                    name_line.paint(
+                                        ui,
+                                        egui::pos2(
+                                            chip_rect.left() + 27.0,
+                                            chip_rect.center().y - name_line.size().y / 2.0,
+                                        ),
+                                        palette.on_accent,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(chip_rect.right() - 10.0, chip_rect.center().y),
+                                        egui::Align2::CENTER_CENTER,
+                                        "×",
+                                        theme::medium(12.0),
+                                        palette.on_accent,
+                                    );
+                                }
+                                if chip_resp.clicked() {
+                                    app.actions
+                                        .push(Action::ToggleCallInviteCandidate(id.clone()));
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(8.0);
+                let add_label = gettext(locale, "Add to call");
+                let (btn_rect, btn_resp) =
+                    ui.allocate_exact_size(vec2(body.width(), 34.0), egui::Sense::click());
+                let btn_resp = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                theme::reveal_focus(&btn_resp);
+                btn_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, add_label.as_ref())
+                });
+                let bg = if btn_resp.hovered() || btn_resp.has_focus() {
+                    palette.accent_hover
+                } else {
+                    palette.accent
+                };
+                ui.painter()
+                    .rect_filled(btn_rect, egui::CornerRadius::same(8), bg);
+                theme::focus_outline(ui, btn_resp.id, btn_rect, 8.0);
+                ui.painter().text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    add_label.as_ref(),
+                    theme::semibold(13.5),
+                    palette.on_accent,
+                );
+                if btn_resp.clicked() {
+                    app.actions.push(Action::InviteToCall(selected));
+                }
+            }
+            ui.add_space(8.0);
+
+            let list_height = ui.available_height().max(48.0);
+            egui::ScrollArea::vertical()
+                .id_salt("call-add-people-list")
+                .max_height(list_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if frequent.is_empty() && all.is_empty() {
+                        ui.add_space(12.0);
+                        theme::text(
+                            ui,
+                            gettext(locale, "No matching contacts"),
+                            theme::regular(13.0),
+                            palette.secondary,
+                        );
+                        return;
+                    }
+                    if !frequent.is_empty() {
+                        theme::text(
+                            ui,
+                            gettext(locale, "Frequently contacted"),
+                            theme::semibold(12.0),
+                            palette.secondary,
+                        );
+                        ui.add_space(4.0);
+                        for candidate in &frequent {
+                            let picked = app.call_add_people_selected.contains(&candidate.id);
+                            let enabled = picked
+                                || app.is_disconnected_roster_member(&candidate.id)
+                                || new_selected < limit;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                add_people_row(ui, app, palette, candidate, picked);
+                            });
+                        }
+                        ui.add_space(8.0);
+                    }
+                    if !all.is_empty() {
+                        theme::text(
+                            ui,
+                            gettext(locale, "All contacts"),
+                            theme::semibold(12.0),
+                            palette.secondary,
+                        );
+                        ui.add_space(4.0);
+                        for candidate in &all {
+                            let picked = app.call_add_people_selected.contains(&candidate.id);
+                            let enabled = picked
+                                || app.is_disconnected_roster_member(&candidate.id)
+                                || new_selected < limit;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                add_people_row(ui, app, palette, candidate, picked);
+                            });
+                        }
+                    }
+                });
+        },
+    );
+}
+
+fn add_people_row(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    palette: &Palette,
+    candidate: &crate::app::CallInviteCandidate,
+    picked: bool,
+) {
+    let row_height = 46.0;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), row_height), egui::Sense::click());
+    theme::reveal_focus(&response);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), picked, &candidate.name)
+    });
+    let mut toggled = false;
+    if ui.is_rect_visible(rect) {
+        if response.hovered() || picked {
+            widgets::dialog_row_highlight(ui, rect, palette.surface_hover);
+        }
+        let check = Rect::from_center_size(
+            egui::pos2(rect.right() - 16.0, rect.center().y),
+            Vec2::splat(18.0),
+        );
+        toggled = widgets::round_check(
+            ui,
+            palette,
+            check,
+            &candidate.id,
+            picked,
+            true,
+            &candidate.name,
+        );
+        let avatar = Rect::from_center_size(
+            egui::pos2(rect.left() + 20.0, rect.center().y),
+            Vec2::splat(32.0),
+        );
+        let picture = app.call_invite_avatar(&candidate.id);
+        widgets::paint_avatar(
+            ui,
+            palette,
+            avatar,
+            &candidate.name,
+            &candidate.id,
+            picture.as_deref(),
+        );
+        let left = rect.left() + 44.0;
+        let width = (rect.width() - 78.0).max(20.0);
+        let line = widgets::line(
+            ui,
+            &candidate.name,
+            theme::medium(13.5),
+            palette.text,
+            width,
+            1,
+        );
+        line.paint(
+            ui,
+            egui::pos2(left, rect.center().y - line.size().y / 2.0),
+            palette.text,
+        );
+    }
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+        || toggled
+    {
+        app.actions
+            .push(Action::ToggleCallInviteCandidate(candidate.id.clone()));
     }
 }
 
@@ -828,7 +1497,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             if !egui::Popup::is_any_open(ui.ctx())
                 && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
-                if app.call_fullscreen {
+                if app.call_panel.is_some() && !compact {
+                    app.actions.push(Action::CloseCallAddPeople);
+                } else if app.call_fullscreen {
                     app.actions.push(Action::ToggleCallFullscreen);
                 } else if !compact && call.phase.is_live() && call.phase != CallPhase::Incoming {
                     app.actions.push(Action::LeaveCallSurface);
@@ -865,7 +1536,9 @@ pub fn floating_root(app: &mut App, ui: &mut egui::Ui) {
     if !egui::Popup::is_any_open(ui.ctx())
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        if app.call_fullscreen {
+        if app.call_panel.is_some() && !compact {
+            app.actions.push(Action::CloseCallAddPeople);
+        } else if app.call_fullscreen {
             app.actions.push(Action::ToggleCallFullscreen);
         } else if !compact
             && app
@@ -1619,7 +2292,10 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
     // library refuses to turn a group's voice call into one, so no button
     // offers it.
     let camera = call.group.is_none() || call.video;
-    let buttons = if camera { 4.0 } else { 3.0 };
+    let add_people = crate::calls::group_calls_enabled()
+        && call.phase != CallPhase::Incoming
+        && !app.call_is_private();
+    let buttons = 3.0 + if camera { 1.0 } else { 0.0 } + if add_people { 1.0 } else { 0.0 };
     {
         ui.spacing_mut().item_spacing.x = CONTROL_GAP;
         let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
@@ -1703,6 +2379,22 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
                 .push(Action::SetCallSpeakerMuted(!call.speaker_muted));
         }
         device_menu(ui, app, &speaker, DeviceKind::Speaker, call, palette);
+
+        if add_people {
+            let (fill, tint) = if app.call_panel.is_some() {
+                (palette.text, palette.window)
+            } else {
+                (palette.surface_active, palette.text)
+            };
+            let (icon, tip) = if call.group.is_some() {
+                (Icon::Users, gettext(locale, "Participants"))
+            } else {
+                (Icon::UserPlus, gettext(locale, "Add people"))
+            };
+            if control(ui, icon, fill, tint, &tip, call.phase.is_connected()).clicked() {
+                app.actions.push(Action::ToggleCallAddPeople);
+            }
+        }
 
         let tip = gettext(locale, "Hang up");
         if control(
@@ -2666,5 +3358,289 @@ mod tests {
         out.textures_delta.clear();
         assert!(take_window_input(&ctx));
         assert!(!take_window_input(&ctx));
+    }
+
+    #[test]
+    fn add_people_panel_keeps_controls_visible_at_default_and_minimum_widths() {
+        for size in [CALL_WINDOW_DEFAULT, CALL_WINDOW_MIN] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, _) = App::headless(
+                crate::paths::AppDirs::under(dir.path()),
+                crate::settings::Settings::default(),
+            );
+            app.chats.push(crate::model::Chat::new(
+                "15550000001@s.whatsapp.net".into(),
+                "Peer".into(),
+            ));
+            app.chats.push(crate::model::Chat::new(
+                "15550000002@s.whatsapp.net".into(),
+                "Alice".into(),
+            ));
+            app.call_account = Some(app.account().id.clone());
+            app.call = Some(CallUpdate {
+                generation: 99,
+                chat: "15550000001@s.whatsapp.net".into(),
+                direction: crate::model::CallDirection::Outgoing,
+                video: false,
+                phase: CallPhase::Active,
+                started: Some(Instant::now()),
+                muted: false,
+                camera_on: false,
+                speaker_muted: false,
+                remote_video: false,
+                video_requested: false,
+                outcome: None,
+                peer_audio: None,
+                lost_devices: Vec::new(),
+                microphone: None,
+                speaker: None,
+                camera: None,
+                group: None,
+            });
+            app.call_panel = Some(crate::app::CallSidePanel::AddPeople);
+            app.call_add_people_selected = vec!["15550000002@s.whatsapp.net".into()];
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            ctx.set_embed_viewports(true);
+            crate::theme::install(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(input, |ui| {
+                show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+            let tree = out
+                .platform_output
+                .accesskit_update
+                .expect("accessibility tree");
+            let all_labels: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+                .collect();
+            for expected in ["Add people", "Mute", "Hang up", "Alice"] {
+                let node = tree
+                    .nodes
+                    .iter()
+                    .find_map(|(_, node)| {
+                        node.label()
+                            .or_else(|| node.value())
+                            .is_some_and(|label| label.contains(expected))
+                            .then_some(node)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing {expected:?} at {size:?}; embed={} nodes={} got={all_labels:?}",
+                            ctx.embed_viewports(),
+                            tree.nodes.len()
+                        )
+                    });
+                if let Some(bounds) = node.bounds() {
+                    assert!(
+                        bounds.x1 <= f64::from(size.x) + 1.0
+                            && bounds.y1 <= f64::from(size.y) + 1.0,
+                        "{expected:?} clipped outside window {size:?}: {bounds:?}"
+                    );
+                }
+            }
+            // In narrow stacked mode, Hang up sits below the panel (non-overlapping).
+            let find_bounds = |name: &str| {
+                tree.nodes.iter().find_map(|(_, node)| {
+                    node.label()
+                        .is_some_and(|label| label == name)
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+            };
+            if let (Some(hang_up), Some(add_btn)) =
+                (find_bounds("Hang up"), find_bounds("Add to call"))
+            {
+                if size.x < 600.0 {
+                    assert!(
+                        hang_up.y0 >= add_btn.y1 - 1.0,
+                        "Hang up overlaps stacked panel at {size:?}: hang_up={hang_up:?} add_btn={add_btn:?}"
+                    );
+                } else {
+                    assert!(
+                        hang_up.x1 <= add_btn.x0 + 1.0,
+                        "Hang up overlaps side panel at {size:?}: hang_up={hang_up:?} add_btn={add_btn:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn participants_panel_shows_ring_and_hides_add_people_for_bound_group_calls() {
+        for bound in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, _) = App::headless(
+                crate::paths::AppDirs::under(dir.path()),
+                crate::settings::Settings::default(),
+            );
+            let chat_id = if bound {
+                "120363000000000001@g.us"
+            } else {
+                "15550000001@s.whatsapp.net"
+            };
+            app.accounts[0]
+                .chats
+                .push(crate::model::Chat::new(chat_id.into(), "Family".into()));
+            app.accounts[0].chats.push(crate::model::Chat::new(
+                "15550000001@s.whatsapp.net".into(),
+                "Alice".into(),
+            ));
+            app.accounts[0].chats.push(crate::model::Chat::new(
+                "15550000002@s.whatsapp.net".into(),
+                "Bob".into(),
+            ));
+            app.call_account = Some(app.account().id.clone());
+            app.call = Some(CallUpdate {
+                generation: 2,
+                chat: chat_id.into(),
+                direction: crate::model::CallDirection::Outgoing,
+                video: false,
+                phase: CallPhase::Active,
+                started: Some(Instant::now()),
+                outcome: None,
+                muted: false,
+                speaker_muted: false,
+                camera_on: false,
+                remote_video: false,
+                video_requested: false,
+                peer_audio: None,
+                lost_devices: Vec::new(),
+                microphone: None,
+                speaker: None,
+                camera: None,
+                group: Some(crate::calls::GroupCall {
+                    participants: vec![
+                        crate::calls::Participant {
+                            id: "15550000001@s.whatsapp.net".into(),
+                            joined: true,
+                            video: false,
+                        },
+                        crate::calls::Participant {
+                            id: "15550000002@s.whatsapp.net".into(),
+                            joined: false,
+                            video: false,
+                        },
+                    ],
+                    ..crate::calls::GroupCall::default()
+                }),
+            });
+            app.call_panel = Some(crate::app::CallSidePanel::Participants);
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            ctx.set_embed_viewports(true);
+            crate::theme::install(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, CALL_WINDOW_DEFAULT)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input.clone(), |ui| show(&mut app, ui.ctx()));
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(input, |ui| show(&mut app, ui.ctx()));
+            out.textures_delta.clear();
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let labels: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+                .collect();
+            assert!(labels.contains(&"In this call"), "got {labels:?}");
+            assert!(labels.contains(&"Invited"), "got {labels:?}");
+            assert!(labels.contains(&"Ring"), "got {labels:?}");
+            assert!(labels.contains(&"2 connected"), "got {labels:?}");
+            assert_eq!(
+                labels.contains(&"Add people"),
+                !bound,
+                "bound={bound}: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_people_chips_prune_locked_contacts_and_keep_submit_visible_at_min_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        );
+        app.call_account = Some(app.account().id.clone());
+        let mut selected = Vec::new();
+        for i in 0..10 {
+            let id = format!("15550000{i:03}@s.whatsapp.net");
+            let name = format!("Very Long Contact Name Number {i} For Chip Wrapping");
+            app.chats.push(crate::model::Chat::new(id.clone(), name));
+            selected.push(id);
+        }
+        // Lock the first selected contact before rendering.
+        app.chats[0].locked = true;
+        app.call_add_people_selected = selected;
+        app.call = Some(CallUpdate {
+            generation: 3,
+            chat: "15550009999@s.whatsapp.net".into(),
+            direction: crate::model::CallDirection::Outgoing,
+            video: false,
+            phase: CallPhase::Active,
+            started: Some(Instant::now()),
+            muted: false,
+            camera_on: false,
+            speaker_muted: false,
+            remote_video: false,
+            video_requested: false,
+            outcome: None,
+            peer_audio: None,
+            lost_devices: Vec::new(),
+            microphone: None,
+            speaker: None,
+            camera: None,
+            group: None,
+        });
+        app.call_panel = Some(crate::app::CallSidePanel::AddPeople);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.set_embed_viewports(true);
+        crate::theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, CALL_WINDOW_MIN)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input.clone(), |ui| show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(input, |ui| show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+
+        assert!(
+            !app.call_add_people_selected
+                .contains(&"15550000000@s.whatsapp.net".to_owned()),
+            "newly locked contact must be pruned before rendering chips"
+        );
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let find_bounds = |name: &str| {
+            tree.nodes.iter().find_map(|(_, node)| {
+                node.label()
+                    .is_some_and(|label| label == name)
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+        };
+        let add_to_call = find_bounds("Add to call").expect("Add to call button must be visible");
+        let hang_up = find_bounds("Hang up").expect("Hang up button must be visible");
+        assert!(
+            add_to_call.y1 <= f64::from(CALL_WINDOW_MIN.y) + 1.0
+                && add_to_call.y1 <= hang_up.y0 + 1.0,
+            "Add to call pushed out of view at min size: add_to_call={add_to_call:?} hang_up={hang_up:?}"
+        );
     }
 }

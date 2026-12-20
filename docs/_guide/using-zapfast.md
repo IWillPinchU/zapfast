@@ -643,8 +643,9 @@ supported, each call opens in its own window alongside your chats, the pin
 button in the top corner toggles always-on-top where the window manager supports it (ignored on Wayland), closing the call window hangs
 up (or declines an incoming call), and minimizing or closing the main chat
 window keeps the call window open. A locked chat's call stays in the discreet
-strip at the bottom of the window until you open its folder. Escape shrinks the
-call to the compact window, and leaves full screen first if active. A call you
+strip at the bottom of the window until you open its folder. Escape closes
+the Add people picker first if open, otherwise leaves full screen if active,
+and then shrinks the call to the compact window. A call you
 hang up or decline leaves the screen at once; one the other side ends, declines,
 or misses, or one that could not connect, says so for a second and a half.
 
@@ -694,8 +695,10 @@ take out and your voice goes out as it is; there is nothing to switch.
 ### Group calls
 
 Group calls are experimental. A group's header has the same call buttons as
-a person's, a call to one of your groups rings here as any call does, and a
-call link in a message (`call.whatsapp.com/voice/…` or `/video/…`) asks first,
+a person's, a call to one of your groups rings here as any call does, and you
+can click **Add people** during an active one-to-one or group call to invite
+more contacts (turning a one-to-one call into a group call). A call link in a
+message (`call.whatsapp.com/voice/…` or `/video/…`) asks first,
 then joins that call with your microphone on, and your camera too for a
 `/video/` link. Everyone hears everyone, and each person's video gets a tile of its own.
 In testing your own video, as the others see it, still stopped for a moment

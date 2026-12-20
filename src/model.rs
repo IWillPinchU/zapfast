@@ -3035,6 +3035,18 @@ pub enum Action {
     DeclineCall,
     /// Ends the current call.
     HangupCall,
+    /// Opens or closes the call's side panel (Participants for group calls, Add people for 1:1).
+    ToggleCallAddPeople,
+    /// Switches the call's side panel directly to the Add people contact picker.
+    OpenCallAddPeople,
+    /// Switches the call's side panel to the group call Participants list.
+    OpenCallParticipants,
+    /// Closes the call's side panel.
+    CloseCallAddPeople,
+    /// Selects or deselects a contact inside the call's "Add people" panel.
+    ToggleCallInviteCandidate(ChatId),
+    /// Invites the selected contacts into the current call.
+    InviteToCall(Vec<ChatId>),
     /// Mutes or unmutes the current call's microphone.
     SetCallMuted(bool),
     /// Silences the call's speaker here, or lets it play again; the peer is not told.

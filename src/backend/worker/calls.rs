@@ -21,6 +21,9 @@ use whatsapp_rust::voip::{CallEvent, KeyframeUrgency};
 /// the microphone and speaker streams and the camera thread.
 pub(super) struct CallRuntime {
     pub(super) call: Call,
+    /// Sender paired with `events`, kept here so `watch` and invite tasks reuse
+    /// the same channel for the lifetime of the call.
+    events_tx: async_channel::Sender<CallRuntimeEvent>,
     /// Media-plane events, and the signal that the media task finished.
     pub(super) events: async_channel::Receiver<CallRuntimeEvent>,
     /// Video frames for the UI.
@@ -29,6 +32,11 @@ pub(super) struct CallRuntime {
     watching: bool,
     /// The snapshot the UI was last handed, so the periodic check publishes only real changes.
     last: CallUpdate,
+    /// Queued invite targets dispatched sequentially so block/lock updates are
+    /// re-checked before each target is rung or invited.
+    pending_invites: std::collections::VecDeque<ChatId>,
+    /// Whether a single invite/re-ring request is currently running.
+    invite_in_flight: bool,
 }
 
 /// What a call's background tasks report back to the worker loop.
@@ -41,20 +49,32 @@ pub(super) enum CallRuntimeEvent {
     LinkJoined(Result<whatsapp_rust::voip::CallHandle, String>),
     /// The call service answered a group call we started: it is out, or why it is not.
     GroupStarted(Result<whatsapp_rust::voip::CallHandle, calls::GroupRefusal>),
+    /// One queued invite/re-ring step finished.
+    InviteStepFinished,
+}
+
+enum InviteEligibility {
+    Allowed(whatsapp_rust::Jid),
+    Blocked,
+    Locked,
+    Skip,
 }
 
 impl CallRuntime {
     /// A runtime whose media plane is not watched yet: a call that is still ringing has no handle
     /// to watch, and gets one the moment it is placed or answered.
     pub(super) fn new(call: Call, frames: Option<async_channel::Receiver<VideoTick>>) -> Self {
-        let (_tx, events) = async_channel::bounded(64);
+        let (events_tx, events) = async_channel::bounded(64);
         let last = call.update();
         Self {
             call,
+            events_tx,
             events,
             frames,
             watching: false,
             last,
+            pending_invites: std::collections::VecDeque::new(),
+            invite_in_flight: false,
         }
     }
 
@@ -62,15 +82,19 @@ impl CallRuntime {
     fn joining(
         call: Call,
         frames: Option<async_channel::Receiver<VideoTick>>,
+        events_tx: async_channel::Sender<CallRuntimeEvent>,
         events: async_channel::Receiver<CallRuntimeEvent>,
     ) -> Self {
         let last = call.update();
         Self {
             call,
+            events_tx,
             events,
             frames,
             watching: false,
             last,
+            pending_invites: std::collections::VecDeque::new(),
+            invite_in_flight: false,
         }
     }
 
@@ -83,8 +107,7 @@ impl CallRuntime {
             return;
         };
         self.watching = true;
-        let (tx, events) = async_channel::bounded(64);
-        self.events = events;
+        let tx = self.events_tx.clone();
         // The handle's event queue has one reader, and this is it.
         let Some(mut media) = handle.take_events() else {
             log::warn!("[CALL] the call's events were already taken");
@@ -360,14 +383,15 @@ impl Worker {
         .await;
         match placed {
             Ok((call, frames)) => {
-                let (tx, events) = async_channel::bounded(1);
+                let (tx, events) = async_channel::bounded(64);
+                let answer_tx = tx.clone();
                 // The call service's answer, as the runtime's first event.
                 tokio::spawn(async move {
                     if let Ok(answer) = answers.recv().await {
-                        let _ = tx.send(CallRuntimeEvent::GroupStarted(answer)).await;
+                        let _ = answer_tx.send(CallRuntimeEvent::GroupStarted(answer)).await;
                     }
                 });
-                let runtime = CallRuntime::joining(call, frames, events);
+                let runtime = CallRuntime::joining(call, frames, tx, events);
                 let update = runtime.call.update();
                 self.call = Some(runtime);
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -435,14 +459,15 @@ impl Worker {
             Call::join_link(&client, generation, token, video, resolved, &cancel, done).await;
         match joined {
             Ok((call, frames)) => {
-                let (tx, events) = async_channel::bounded(1);
+                let (tx, events) = async_channel::bounded(64);
+                let answer_tx = tx.clone();
                 // The join's answer, as the runtime's first event.
                 tokio::spawn(async move {
                     if let Ok(answer) = answers.recv().await {
-                        let _ = tx.send(CallRuntimeEvent::LinkJoined(answer)).await;
+                        let _ = answer_tx.send(CallRuntimeEvent::LinkJoined(answer)).await;
                     }
                 });
-                let runtime = CallRuntime::joining(call, frames, events);
+                let runtime = CallRuntime::joining(call, frames, tx, events);
                 let update = runtime.call.update();
                 self.call = Some(runtime);
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -557,6 +582,167 @@ impl Worker {
         };
         if let Some(update) = update {
             self.emit_call(update);
+        }
+    }
+
+    pub(super) fn invite_to_call(&mut self, chats: Vec<ChatId>) {
+        if !calls::group_calls_enabled() {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "Group calls are turned off in this build")
+                    .into_owned(),
+            ));
+            return;
+        }
+        let Some(runtime) = self.call.as_ref() else {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "No active call to invite people to")
+                    .into_owned(),
+            ));
+            return;
+        };
+        if !runtime.call.phase().is_connected() {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "Wait for the call to connect first")
+                    .into_owned(),
+            ));
+            return;
+        }
+        if runtime.call.handle().is_none() {
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "Could not invite people to this call")
+                    .into_owned(),
+            ));
+            return;
+        }
+        let me = self.me();
+        let mut seen: std::collections::HashSet<String> =
+            runtime.pending_invites.iter().cloned().collect();
+        let mut queued = 0usize;
+        let mut blocked = false;
+        let mut to_push = Vec::new();
+        for chat in chats {
+            let canonical = self.canonical_str(&chat);
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            match self.invite_eligibility(&canonical, &me) {
+                InviteEligibility::Allowed(_) => {
+                    to_push.push(canonical);
+                    queued += 1;
+                }
+                InviteEligibility::Blocked => blocked = true,
+                InviteEligibility::Locked | InviteEligibility::Skip => {}
+            }
+        }
+        let Some(runtime) = self.call.as_mut() else {
+            return;
+        };
+        runtime.pending_invites.extend(to_push);
+        let busy = runtime.invite_in_flight;
+        if queued == 0 && !busy {
+            if blocked {
+                self.emit(Event::Error(
+                    crate::i18n::gettext(self.locale, "Unblock this contact to call them.")
+                        .into_owned(),
+                ));
+            }
+            return;
+        }
+        self.dispatch_next_call_invite();
+    }
+
+    fn invite_eligibility(&self, canonical: &str, me: &str) -> InviteEligibility {
+        if canonical == me {
+            return InviteEligibility::Skip;
+        }
+        if self.blocklist.contains(canonical) {
+            return InviteEligibility::Blocked;
+        }
+        if self
+            .archive
+            .chat(canonical)
+            .ok()
+            .flatten()
+            .is_some_and(|chat| chat.locked)
+        {
+            return InviteEligibility::Locked;
+        }
+        let Some(jid) = Self::jid_of(canonical) else {
+            return InviteEligibility::Skip;
+        };
+        if jid.is_group() {
+            return InviteEligibility::Skip;
+        }
+        InviteEligibility::Allowed(jid)
+    }
+
+    /// Dispatches at most one queued invite/re-ring request at a time,
+    /// re-checking blocklist and archive lock state immediately before sending.
+    fn dispatch_next_call_invite(&mut self) {
+        let me = self.me();
+        loop {
+            let next = match self.call.as_ref() {
+                Some(runtime) if runtime.invite_in_flight => return,
+                Some(runtime) => {
+                    if !runtime.call.phase().is_connected() || runtime.call.handle().is_none() {
+                        None
+                    } else {
+                        runtime.pending_invites.front().cloned()
+                    }
+                }
+                None => return,
+            };
+            let Some(canonical) = next else {
+                if let Some(runtime) = self.call.as_mut() {
+                    runtime.pending_invites.clear();
+                }
+                return;
+            };
+            if let Some(runtime) = self.call.as_mut() {
+                runtime.pending_invites.pop_front();
+            }
+            let InviteEligibility::Allowed(jid) = self.invite_eligibility(&canonical, &me) else {
+                continue;
+            };
+            let Some(runtime) = self.call.as_ref() else {
+                return;
+            };
+            let state = runtime
+                .call
+                .invite_target_state_canonical(&canonical, |id| self.canonical_str(id));
+            if matches!(state, calls::InviteTarget::AlreadyConnected) {
+                continue;
+            }
+            let Some(handle) = runtime.call.handle() else {
+                return;
+            };
+            let tx = runtime.events_tx.clone();
+            if let Some(runtime) = self.call.as_mut() {
+                runtime.invite_in_flight = true;
+            }
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    match state {
+                        calls::InviteTarget::AlreadyConnected => unreachable!(),
+                        calls::InviteTarget::RingExisting(roster_jid) => {
+                            handle.ring_participant(&roster_jid).await
+                        }
+                        calls::InviteTarget::InviteNew => handle.invite_participant(&jid).await,
+                    }
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        log::warn!("[CALL] could not invite participant: {error}");
+                    }
+                    Err(_) => {
+                        log::warn!("[CALL] invite participant timed out");
+                    }
+                }
+                let _ = tx.send(CallRuntimeEvent::InviteStepFinished).await;
+            });
+            return;
         }
     }
 
@@ -696,6 +882,11 @@ impl Worker {
                     update
                 }
                 CallRuntimeEvent::Ended => runtime.call.media_ended(),
+                CallRuntimeEvent::InviteStepFinished => {
+                    runtime.invite_in_flight = false;
+                    self.dispatch_next_call_invite();
+                    return;
+                }
                 CallRuntimeEvent::Media(media) => {
                     if matches!(media, CallEvent::RelayAllocated)
                         && runtime.call.is_video()
@@ -2406,5 +2597,39 @@ mod tests {
             })
         ));
         assert!(missed_call_stub(StubType::GROUP_CREATE).is_none());
+    }
+
+    #[test]
+    fn invite_eligibility_rejects_locked_blocked_self_and_groups() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        let me = worker.me();
+        let locked = "15550000101@s.whatsapp.net";
+        let blocked = "15550000102@s.whatsapp.net";
+        let allowed = "15550000103@s.whatsapp.net";
+        let group = "120363000000000104@g.us";
+        worker.archive.ensure_chat(locked, "Secret").unwrap();
+        worker.archive.set_locked(locked, true).unwrap();
+        worker.blocklist.ids = Some([blocked.to_owned()].into());
+
+        assert!(matches!(
+            worker.invite_eligibility(&me, &me),
+            InviteEligibility::Skip
+        ));
+        assert!(matches!(
+            worker.invite_eligibility(locked, &me),
+            InviteEligibility::Locked
+        ));
+        assert!(matches!(
+            worker.invite_eligibility(blocked, &me),
+            InviteEligibility::Blocked
+        ));
+        assert!(matches!(
+            worker.invite_eligibility(group, &me),
+            InviteEligibility::Skip
+        ));
+        assert!(matches!(
+            worker.invite_eligibility(allowed, &me),
+            InviteEligibility::Allowed(_)
+        ));
     }
 }

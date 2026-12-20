@@ -573,6 +573,10 @@ pub enum Command {
     DeclineCall,
     /// Ends the current call.
     HangupCall,
+    /// Invites people into the active 1:1 or group call (promoting a 1:1 call).
+    InviteToCall {
+        chats: Vec<ChatId>,
+    },
     /// Mutes or unmutes the current call's microphone through the engine.
     SetCallMuted(bool),
     /// Silences the call's speaker here, or lets it play again; the peer is not told.

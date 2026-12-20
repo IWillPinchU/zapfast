@@ -1631,6 +1631,21 @@ impl std::error::Error for Cancelled {}
 /// group has no call button, a call link is not joined, and an incoming group call does not take
 /// the screen: the window only says who is calling and to answer on the phone, and sends WhatsApp
 /// nothing, so the phone keeps ringing. Both ways stay compiled and tested.
+/// Maximum number of participants in a WhatsApp group call, including us.
+pub const MAX_CALL_PARTICIPANTS: usize = 32;
+
+/// How inviting a target JID should interact with the call's current roster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InviteTarget {
+    /// Already connected on the call.
+    AlreadyConnected,
+    /// Present in the authoritative group roster, but disconnected: re-ring them
+    /// using the exact JID stored in the roster entry.
+    RingExisting(Jid),
+    /// Not yet on the roster (or still a 1:1 call): invite them.
+    InviteNew,
+}
+
 /// Read it through [`group_calls_enabled`], which tests can override on their own thread.
 pub const GROUP_CALLS_ENABLED: bool = true;
 
@@ -1765,6 +1780,10 @@ pub struct Call {
     /// When the call was made here, on the monotonic clock: how long a ring has lasted is measured
     /// from it, so a change to the computer's clock never ends or prolongs one.
     rang: std::time::Instant,
+    /// Our own identities (privacy id and phone number) on an outgoing call, kept
+    /// here so a 1:1 call promoted to a group call initializes `GroupRoster::own`
+    /// and never counts our own connected entry as someone answering.
+    own: Vec<Jid>,
     /// The roster of a group call; `None` for a one-to-one call.
     group: Option<GroupRoster>,
     /// The task joining a call link, until it has joined: hanging up stops it.
@@ -2040,6 +2059,11 @@ impl Call {
             pipe.is_some()
         );
 
+        let own: Vec<Jid> = [client.lid(), client.pn()]
+            .into_iter()
+            .flatten()
+            .map(|jid| jid.to_non_ad())
+            .collect();
         let (video_pipe, frames) = match pipe {
             Some((pipeline, frames)) => (Some(pipeline), Some(frames)),
             None => (None, None),
@@ -2072,6 +2096,7 @@ impl Call {
                 speaker_device: speaker,
                 camera,
                 lost_devices: Vec::new(),
+                own,
                 group: None,
                 join_task: None,
             },
@@ -2115,6 +2140,7 @@ impl Call {
             peer_video_request: None,
             began: crate::util::now(),
             rang: std::time::Instant::now(),
+            own: Vec::new(),
             group,
             join_task: None,
         }
@@ -2212,6 +2238,7 @@ impl Call {
                 speaker_device: speaker,
                 camera,
                 lost_devices,
+                own: Vec::new(),
                 group: Some(GroupRoster {
                     link: true,
                     ..GroupRoster::default()
@@ -2269,7 +2296,7 @@ impl Call {
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
-        let own = [client.lid(), client.pn()]
+        let own: Vec<Jid> = [client.lid(), client.pn()]
             .into_iter()
             .flatten()
             .map(|jid| jid.to_non_ad())
@@ -2334,6 +2361,7 @@ impl Call {
                 speaker_device: speaker,
                 camera,
                 lost_devices,
+                own: own.clone(),
                 group: Some(GroupRoster {
                     own,
                     ..GroupRoster::default()
@@ -2454,6 +2482,7 @@ impl Call {
             peer_video_request: None,
             began: crate::util::now(),
             rang: std::time::Instant::now(),
+            own: Vec::new(),
             group: None,
             join_task: None,
         }
@@ -2529,6 +2558,46 @@ impl Call {
     /// person can join.
     pub fn is_group(&self) -> bool {
         self.group.is_some()
+    }
+
+    /// Whether `target` should be invited as new, re-rung, or skipped because
+    /// they are already connected in this call. Matches roster entries by both
+    /// `participant_id` and raw privacy JID using `canonicalize`, so a
+    /// connected participant stored only under `@lid` is never invited twice.
+    pub fn invite_target_state_canonical(
+        &self,
+        canonical_target: &str,
+        canonicalize: impl Fn(&str) -> String,
+    ) -> InviteTarget {
+        if let Some(roster) = self.group.as_ref() {
+            let mut ring_jid = None;
+            for person in &roster.participants {
+                let by_id = canonicalize(&participant_id(person)) == canonical_target;
+                let by_jid = canonicalize(&person.jid.to_non_ad_string()) == canonical_target;
+                if by_id || by_jid {
+                    if person.is_connected() {
+                        return InviteTarget::AlreadyConnected;
+                    }
+                    ring_jid.get_or_insert_with(|| person.jid.to_non_ad());
+                }
+            }
+            return match ring_jid {
+                Some(jid) => InviteTarget::RingExisting(jid),
+                None => InviteTarget::InviteNew,
+            };
+        }
+        if canonicalize(&self.chat) == canonical_target {
+            InviteTarget::AlreadyConnected
+        } else {
+            InviteTarget::InviteNew
+        }
+    }
+
+    /// Whether `target` should be invited as new, re-rung, or skipped because
+    /// they are already connected in this call.
+    #[cfg(test)]
+    pub fn invite_target_state(&self, target: &Jid) -> InviteTarget {
+        self.invite_target_state_canonical(&target.to_non_ad_string(), str::to_owned)
     }
 
     /// When the call was placed or began to ring, Unix seconds.
@@ -2867,15 +2936,22 @@ impl Call {
             );
             return None;
         }
-        if let Some(roster) = self.group.as_mut() {
+        if let CallAction::GroupUpdate { update } = action {
+            let promoted = self.group.is_none();
+            let changed = self
+                .group
+                .get_or_insert_with(|| GroupRoster {
+                    own: self.own.clone(),
+                    ..GroupRoster::default()
+                })
+                .apply(update);
+            if !changed && !promoted {
+                return None;
+            }
+            return self.someone_answered().or_else(|| Some(self.update()));
+        }
+        if self.group.is_some() {
             match action {
-                // A newer roster: someone joined, left, or was asked in.
-                CallAction::GroupUpdate { update } => {
-                    if !roster.apply(update) {
-                        return None;
-                    }
-                    return self.someone_answered().or_else(|| Some(self.update()));
-                }
                 // One invited member's answer speaks for that member alone; the call goes on for
                 // everyone else, and the roster says who is on it. The library leaves the call
                 // registered for the same reason.
@@ -2942,9 +3018,16 @@ impl Call {
     /// Applies one media-plane event.
     pub fn media(&mut self, event: &CallEvent) -> Option<CallUpdate> {
         match event {
-            // The committed roster of a group call: who joined, who left.
+            // The committed roster of a group call (or a 1:1 call promoted to one).
             CallEvent::GroupUpdated(update) => {
-                let changed = self.group.as_mut()?.apply(update);
+                let promoted = self.group.is_none();
+                let changed = self
+                    .group
+                    .get_or_insert_with(|| GroupRoster {
+                        own: self.own.clone(),
+                        ..GroupRoster::default()
+                    })
+                    .apply(update);
                 if changed {
                     log::info!(
                         "[CALL] group roster call_id={} transaction={} joined={} listed={}",
@@ -2958,7 +3041,7 @@ impl Call {
                         update.participants.len()
                     );
                 }
-                if !changed {
+                if !changed && !promoted {
                     return None;
                 }
                 self.someone_answered().or_else(|| Some(self.update()))
@@ -4994,6 +5077,7 @@ mod tests {
             peer_video_request: None,
             began: crate::util::now(),
             rang: std::time::Instant::now(),
+            own: Vec::new(),
             group: None,
             join_task: None,
         }
@@ -5452,6 +5536,115 @@ mod tests {
             .expect("the call service ends it");
         assert_eq!(ended.phase, CallPhase::Ended);
         assert_eq!(ended.outcome, Some(CallOutcome::Answered));
+    }
+
+    #[test]
+    fn one_to_one_call_promotes_to_group_on_group_updated_event() {
+        let mut call = Call::test_answered(PEER);
+        assert!(!call.is_group());
+        let first: Jid = "200000000000001@lid".parse().unwrap();
+        let second: Jid = "200000000000002@lid".parse().unwrap();
+        let third: Jid = "200000000000003@lid".parse().unwrap();
+        assert_eq!(call.invite_target_state(&first), InviteTarget::InviteNew);
+
+        let promoted = call
+            .media(&CallEvent::GroupUpdated(Box::new(roster(
+                1,
+                vec![
+                    member("200000000000001", true),
+                    member("200000000000002", false),
+                ],
+            ))))
+            .expect("promotion emits an update");
+        assert!(call.is_group());
+        assert_eq!(promoted.group.unwrap().participants.len(), 2);
+        assert_eq!(
+            call.invite_target_state(&first),
+            InviteTarget::AlreadyConnected
+        );
+        assert_eq!(
+            call.invite_target_state(&second),
+            InviteTarget::RingExisting(second)
+        );
+        assert_eq!(call.invite_target_state(&third), InviteTarget::InviteNew);
+    }
+
+    #[test]
+    fn one_to_one_call_promotes_to_group_on_group_update_signaling() {
+        let mut call = Call::test_answered(PEER);
+        call.call_id = CALL_ID.to_owned();
+        assert!(!call.is_group());
+        let promoted = call
+            .signaling(&CallAction::GroupUpdate {
+                update: Box::new(roster(
+                    1,
+                    vec![
+                        member("200000000000001", true),
+                        member("200000000000002", true),
+                    ],
+                )),
+            })
+            .expect("promotion emits an update");
+        assert!(call.is_group());
+        assert_eq!(promoted.group.unwrap().joined().count(), 2);
+    }
+
+    #[test]
+    fn promoted_outgoing_call_ignores_own_roster_entry_until_other_joins() {
+        let own_lid: Jid = "200000000000099@lid".parse().unwrap();
+        let mut signaling_call = dialing();
+        signaling_call.own = vec![own_lid.clone()];
+        signaling_call.signaling(&CallAction::GroupUpdate {
+            update: Box::new(roster(1, vec![member("200000000000099", true)])),
+        });
+        assert_eq!(signaling_call.phase(), CallPhase::Dialing);
+
+        let mut media_call = dialing();
+        media_call.own = vec![own_lid];
+        media_call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            1,
+            vec![member("200000000000099", true)],
+        ))));
+        assert_eq!(media_call.phase(), CallPhase::Dialing);
+
+        media_call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            2,
+            vec![
+                member("200000000000099", true),
+                member("200000000000001", true),
+            ],
+        ))));
+        assert_eq!(media_call.phase(), CallPhase::Connecting);
+    }
+
+    #[test]
+    fn invite_target_state_canonical_matches_lid_only_roster_entries() {
+        let mut call = Call::test_answered(PEER);
+        call.media(&CallEvent::GroupUpdated(Box::new(roster(
+            1,
+            vec![
+                member("200000000000001", true),
+                member("200000000000002", false),
+            ],
+        ))));
+        let state = call.invite_target_state_canonical("15550002222@s.whatsapp.net", |id| {
+            if id == "200000000000001@lid" {
+                "15550002222@s.whatsapp.net".to_owned()
+            } else {
+                id.to_owned()
+            }
+        });
+        assert_eq!(state, InviteTarget::AlreadyConnected);
+
+        let lid_jid: Jid = "200000000000002@lid".parse().unwrap();
+        let ring_state = call.invite_target_state_canonical("15550003333@s.whatsapp.net", |id| {
+            if id == "200000000000002@lid" {
+                "15550003333@s.whatsapp.net".to_owned()
+            } else {
+                id.to_owned()
+            }
+        });
+        assert_eq!(ring_state, InviteTarget::RingExisting(lid_jid));
     }
 
     #[test]

@@ -195,11 +195,10 @@ impl App {
         }
         let needle = crate::util::search_key(needle.trim());
         self.with_call_account(|app| {
-            let locked: std::collections::HashSet<&str> = app
+            let chats_by_id: std::collections::HashMap<&str, &Chat> = app
                 .chats
                 .iter()
-                .filter(|chat| chat.locked)
-                .map(|chat| chat.id.as_str())
+                .map(|chat| (chat.id.as_str(), chat))
                 .collect();
             let mut candidates: std::collections::HashMap<
                 String,
@@ -210,13 +209,30 @@ impl App {
                     && app.me.as_deref() != Some(id)
                     && !excluded.contains(id)
                     && !app.blocklist.contains(id)
-                    && !locked.contains(id)
+                    && !chats_by_id.get(id).is_some_and(|chat| chat.locked)
             };
-            for id in app.contacts.keys() {
+            for (id, contact) in &app.contacts {
                 if !eligible(id) {
                     continue;
                 }
-                let name = app.display_name(id);
+                let name = if let Some(chat) = chats_by_id.get(id.as_str()) {
+                    app.chat_title(chat)
+                } else {
+                    let saved = contact
+                        .full_name
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned);
+                    let called = contact
+                        .push_name
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .map(|name| format!("~{name}"));
+                    saved
+                        .or(called)
+                        .or_else(|| crate::model::phone_of(id).map(crate::util::phone))
+                        .unwrap_or_else(|| crate::i18n::gettext(app.locale, "Unknown").into_owned())
+                };
                 let matches = needle.is_empty()
                     || crate::util::search_matches(&crate::util::search_key(&name), &needle)
                     || crate::model::phone_of(id).is_some_and(|phone| phone.contains(&needle));

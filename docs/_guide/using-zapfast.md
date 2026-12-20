@@ -643,8 +643,9 @@ supported, each call opens in its own window alongside your chats, the pin
 button in the top corner toggles always-on-top where the window manager supports it (ignored on Wayland), closing the call window hangs
 up (or declines an incoming call), and minimizing or closing the main chat
 window keeps the call window open. A locked chat's call stays in the discreet
-strip at the bottom of the window until you open its folder. Escape shrinks the
-call to the compact window, and leaves full screen first if active. A call you
+strip at the bottom of the window until you open its folder. Escape closes
+the Add people picker first if open, otherwise leaves full screen if active,
+and then shrinks the call to the compact window. A call you
 hang up or decline leaves the screen at once; one the other side ends, declines,
 or misses, or one that could not connect, says so for a second and a half.
 

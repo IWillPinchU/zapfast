@@ -37,9 +37,6 @@ pub(super) struct CallRuntime {
     pending_invites: std::collections::VecDeque<ChatId>,
     /// Whether a single invite/re-ring request is currently running.
     invite_in_flight: bool,
-    /// Outcomes accumulated for the active invite batch.
-    invite_succeeded: u32,
-    invite_failed: u32,
 }
 
 /// What a call's background tasks report back to the worker loop.
@@ -53,7 +50,7 @@ pub(super) enum CallRuntimeEvent {
     /// The call service answered a group call we started: it is out, or why it is not.
     GroupStarted(Result<whatsapp_rust::voip::CallHandle, calls::GroupRefusal>),
     /// One queued invite/re-ring step finished.
-    InviteStepFinished { ok: bool },
+    InviteStepFinished,
 }
 
 enum InviteEligibility {
@@ -78,8 +75,6 @@ impl CallRuntime {
             last,
             pending_invites: std::collections::VecDeque::new(),
             invite_in_flight: false,
-            invite_succeeded: 0,
-            invite_failed: 0,
         }
     }
 
@@ -100,8 +95,6 @@ impl CallRuntime {
             last,
             pending_invites: std::collections::VecDeque::new(),
             invite_in_flight: false,
-            invite_succeeded: 0,
-            invite_failed: 0,
         }
     }
 
@@ -683,39 +676,6 @@ impl Worker {
         InviteEligibility::Allowed(jid)
     }
 
-    /// Emits summary toasts for any completed invite batch. Names are omitted
-    /// so a chat locked after dispatch can never leak through a toast, and mixed
-    /// batches report both successes and failures.
-    fn flush_invite_outcomes(&mut self) {
-        let Some(runtime) = self.call.as_mut() else {
-            return;
-        };
-        let succeeded = std::mem::take(&mut runtime.invite_succeeded);
-        let failed = std::mem::take(&mut runtime.invite_failed);
-        if succeeded > 0 {
-            self.emit(Event::Info(
-                crate::i18n::ngettext(
-                    self.locale,
-                    "Invited {count} person to the call",
-                    "Invited {count} people to the call",
-                    succeeded,
-                )
-                .replace("{count}", &succeeded.to_string()),
-            ));
-        }
-        if failed > 0 {
-            self.emit(Event::Error(
-                crate::i18n::ngettext(
-                    self.locale,
-                    "Could not invite {count} person to the call",
-                    "Could not invite {count} people to the call",
-                    failed,
-                )
-                .replace("{count}", &failed.to_string()),
-            ));
-        }
-    }
-
     /// Dispatches at most one queued invite/re-ring request at a time,
     /// re-checking blocklist and archive lock state immediately before sending.
     fn dispatch_next_call_invite(&mut self) {
@@ -736,7 +696,6 @@ impl Worker {
                 if let Some(runtime) = self.call.as_mut() {
                     runtime.pending_invites.clear();
                 }
-                self.flush_invite_outcomes();
                 return;
             };
             if let Some(runtime) = self.call.as_mut() {
@@ -755,7 +714,6 @@ impl Worker {
                 continue;
             }
             let Some(handle) = runtime.call.handle() else {
-                self.flush_invite_outcomes();
                 return;
             };
             let tx = runtime.events_tx.clone();
@@ -773,18 +731,16 @@ impl Worker {
                     }
                 })
                 .await;
-                let ok = match result {
-                    Ok(Ok(())) => true,
+                match result {
+                    Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         log::warn!("[CALL] could not invite participant: {error}");
-                        false
                     }
                     Err(_) => {
                         log::warn!("[CALL] invite participant timed out");
-                        false
                     }
-                };
-                let _ = tx.send(CallRuntimeEvent::InviteStepFinished { ok }).await;
+                }
+                let _ = tx.send(CallRuntimeEvent::InviteStepFinished).await;
             });
             return;
         }
@@ -926,13 +882,8 @@ impl Worker {
                     update
                 }
                 CallRuntimeEvent::Ended => runtime.call.media_ended(),
-                CallRuntimeEvent::InviteStepFinished { ok } => {
+                CallRuntimeEvent::InviteStepFinished => {
                     runtime.invite_in_flight = false;
-                    if ok {
-                        runtime.invite_succeeded += 1;
-                    } else {
-                        runtime.invite_failed += 1;
-                    }
                     self.dispatch_next_call_invite();
                     return;
                 }
@@ -2679,31 +2630,6 @@ mod tests {
         assert!(matches!(
             worker.invite_eligibility(allowed, &me),
             InviteEligibility::Allowed(_)
-        ));
-    }
-
-    #[test]
-    fn flush_invite_outcomes_reports_both_counts_without_names() {
-        let (mut worker, events, _, _) = receipt_tests::worker();
-        let mut runtime = CallRuntime::new(Call::test_answered("15550000001@s.whatsapp.net"), None);
-        runtime.invite_succeeded = 2;
-        runtime.invite_failed = 1;
-        worker.call = Some(runtime);
-        worker.flush_invite_outcomes();
-
-        let emitted: Vec<Event> = events.try_iter().collect();
-        assert_eq!(
-            emitted.len(),
-            2,
-            "expected both info and error: {emitted:?}"
-        );
-        assert!(matches!(
-            &emitted[0],
-            Event::Info(text) if text == "Invited 2 people to the call"
-        ));
-        assert!(matches!(
-            &emitted[1],
-            Event::Error(text) if text == "Could not invite 1 person to the call"
         ));
     }
 }

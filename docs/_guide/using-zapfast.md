@@ -702,7 +702,8 @@ take out and your voice goes out as it is; there is nothing to switch.
 Group calls are experimental. A group's header has the same call buttons as
 a person's, a call to one of your groups rings here as any call does, and you
 can click **Add people** during an active one-to-one or group call to invite
-more contacts (turning a one-to-one call into a group call). A call link in a
+more contacts. Turning a one-to-one call into a group call clears any incoming
+audio warning from the original call. A call link in a
 message (`call.whatsapp.com/voice/…` or `/video/…`) asks first,
 then joins that call with your microphone on, and your camera too for a
 `/video/` link. Everyone hears everyone, and each person's video gets a tile of its own.

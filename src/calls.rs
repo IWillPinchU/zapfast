@@ -2938,6 +2938,7 @@ impl Call {
         }
         if let CallAction::GroupUpdate { update } = action {
             let promoted = self.group.is_none();
+            self.peer_audio = None;
             let changed = self
                 .group
                 .get_or_insert_with(|| GroupRoster {
@@ -3021,6 +3022,7 @@ impl Call {
             // The committed roster of a group call (or a 1:1 call promoted to one).
             CallEvent::GroupUpdated(update) => {
                 let promoted = self.group.is_none();
+                self.peer_audio = None;
                 let changed = self
                     .group
                     .get_or_insert_with(|| GroupRoster {
@@ -3065,16 +3067,14 @@ impl Call {
                 );
                 self.ended_by(CallOutcome::ConnectionLost)
             }
-            // The audio-health alarms, which are the only place a call that is connected but
-            // carrying no audio says so. Each fires on its own schedule and repeats while the
-            // condition holds, so only a change is published: the counters in the log are the
-            // diagnosis, the screen only has room for the reason.
+            // These alarms measure the direct receive path. A queued alarm can arrive after
+            // promotion to a group call, where audio uses a different receive path.
             CallEvent::AudioSilent {
                 dominant_reason,
                 rtp_received,
                 frames_produced,
                 silent_for_ms,
-            } => {
+            } if !self.is_group() => {
                 log::warn!(
                     "[CALL] the peer's audio is not becoming sound: reason={dominant_reason:?} silent_ms={silent_for_ms} rtp_received={rtp_received} frames_produced={frames_produced}"
                 );
@@ -3085,7 +3085,7 @@ impl Call {
                 self.peer_audio = Some(PeerAudio::Silent(reason));
                 Some(self.update())
             }
-            CallEvent::AudioReceptionStalled { silent_for_ms } => {
+            CallEvent::AudioReceptionStalled { silent_for_ms } if !self.is_group() => {
                 log::warn!("[CALL] no audio is arriving from the peer: silent_ms={silent_for_ms}");
                 if self.peer_audio == Some(PeerAudio::Stalled) {
                     return None;
@@ -5542,6 +5542,13 @@ mod tests {
     fn one_to_one_call_promotes_to_group_on_group_updated_event() {
         let mut call = Call::test_answered(PEER);
         assert!(!call.is_group());
+        let stalled = CallEvent::AudioReceptionStalled {
+            silent_for_ms: 3_000,
+        };
+        assert_eq!(
+            call.media(&stalled).unwrap().peer_audio,
+            Some(PeerAudio::Stalled)
+        );
         let first: Jid = "200000000000001@lid".parse().unwrap();
         let second: Jid = "200000000000002@lid".parse().unwrap();
         let third: Jid = "200000000000003@lid".parse().unwrap();
@@ -5558,6 +5565,8 @@ mod tests {
             .expect("promotion emits an update");
         assert!(call.is_group());
         assert_eq!(promoted.group.unwrap().participants.len(), 2);
+        assert_eq!(promoted.peer_audio, None);
+        assert!(call.media(&stalled).is_none());
         assert_eq!(
             call.invite_target_state(&first),
             InviteTarget::AlreadyConnected
@@ -5574,6 +5583,16 @@ mod tests {
         let mut call = Call::test_answered(PEER);
         call.call_id = CALL_ID.to_owned();
         assert!(!call.is_group());
+        let silent = CallEvent::AudioSilent {
+            dominant_reason: whatsapp_rust::voip_control::MediaSilenceReason::Unknown,
+            rtp_received: 12,
+            frames_produced: 0,
+            silent_for_ms: 3_000,
+        };
+        assert_eq!(
+            call.media(&silent).unwrap().peer_audio,
+            Some(PeerAudio::Silent(SilenceReason::Unknown))
+        );
         let promoted = call
             .signaling(&CallAction::GroupUpdate {
                 update: Box::new(roster(
@@ -5587,6 +5606,8 @@ mod tests {
             .expect("promotion emits an update");
         assert!(call.is_group());
         assert_eq!(promoted.group.unwrap().joined().count(), 2);
+        assert_eq!(promoted.peer_audio, None);
+        assert!(call.media(&silent).is_none());
     }
 
     #[test]

@@ -14151,9 +14151,54 @@ fn publish_unique_with(
     }
 }
 
+/// Creates `{stem}{extension}` or `{stem} ({n}){extension}` exclusively via
+/// `create_new(true)` for album exports on filesystems where atomic
+/// no-overwrite publication (`persist_noclobber`) is unsupported.
+fn copy_unique_create_new(
+    source: &Path,
+    folder: &Path,
+    stem: &str,
+    extension: &str,
+) -> std::io::Result<PathBuf> {
+    let mut input = std::fs::File::open(source)?;
+    let mut number = 1usize;
+    loop {
+        let target = if number == 1 {
+            folder.join(format!("{stem}{extension}"))
+        } else {
+            folder.join(format!("{stem} ({number}){extension}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut output) => {
+                if let Err(error) = std::io::copy(&mut input, &mut output) {
+                    drop(output);
+                    let _ = std::fs::remove_file(&target);
+                    return Err(error);
+                }
+                return Ok(target);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Reserve each destination atomically, including when another save is racing
 /// us. Checking existence before fs::copy could still overwrite a user's file.
-fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+fn save_copy_with_publish(
+    source: &Path,
+    folder: &Path,
+    name: &str,
+    allow_create_new_fallback: bool,
+    publish: impl FnMut(
+        tempfile::TempPath,
+        &Path,
+    ) -> std::result::Result<(), tempfile::PathPersistError>,
+) -> std::io::Result<PathBuf> {
     let raw = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = crate::safety::plain_file_name(raw)
         .chars()
@@ -14214,13 +14259,24 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
         .tempfile_in(folder)?;
     std::io::copy(&mut input, output.as_file_mut())?;
     output.as_file_mut().sync_all()?;
-    publish_unique_with(
-        folder,
-        &stem,
-        &extension,
-        output.into_temp_path(),
-        |temp, target| temp.persist_noclobber(target),
-    )
+    match publish_unique_with(folder, &stem, &extension, output.into_temp_path(), publish) {
+        Err(error)
+            if allow_create_new_fallback && error.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            copy_unique_create_new(source, folder, &stem, &extension)
+        }
+        result => result,
+    }
+}
+
+/// Saves an album attachment to `folder`. Prefers atomic `persist_noclobber`,
+/// falling back to `create_new(true)` only when atomic publication is
+/// unsupported (such as some network shares) so existing album exports keep
+/// working without overwriting files.
+fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+    save_copy_with_publish(source, folder, name, true, |temp, target| {
+        temp.persist_noclobber(target)
+    })
 }
 
 /// Whether a direct-save failure should open the destination dialog instead
@@ -14234,10 +14290,13 @@ fn should_fallback_to_save_dialog(kind: std::io::ErrorKind) -> bool {
     )
 }
 
-/// Ensures `folder` exists, then saves a uniquely named copy of `source` into it.
+/// Ensures `folder` exists, then saves a uniquely named copy of `source` into it
+/// using strict atomic no-overwrite publication.
 fn save_attachment_directly(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
-    save_album_copy(source, folder, name)
+    save_copy_with_publish(source, folder, name, false, |temp, target| {
+        temp.persist_noclobber(target)
+    })
 }
 
 /// Whether the process is running inside a Flatpak sandbox, where direct writes
@@ -17249,6 +17308,46 @@ mod tests {
         assert!(should_fallback_to_save_dialog(ErrorKind::Unsupported));
         assert!(!should_fallback_to_save_dialog(ErrorKind::NotFound));
         assert!(!should_fallback_to_save_dialog(ErrorKind::StorageFull));
+    }
+
+    #[test]
+    fn album_save_falls_back_to_create_new_on_unsupported_while_direct_save_stays_strict() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Share");
+        std::fs::create_dir_all(&dest).unwrap();
+        let source = root.path().join("src.pdf");
+        std::fs::write(&source, b"album-bytes").unwrap();
+        std::fs::write(dest.join("doc.pdf"), b"existing").unwrap();
+
+        let unsupported = |path: tempfile::TempPath, _target: &Path| {
+            Err(tempfile::PathPersistError {
+                error: std::io::Error::from(std::io::ErrorKind::Unsupported),
+                path,
+            })
+        };
+
+        // Direct Save stays strict and returns Unsupported without creating doc (2).pdf.
+        let strict = save_copy_with_publish(&source, &dest, "doc.pdf", false, unsupported);
+        assert_eq!(strict.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        assert!(!dest.join("doc (2).pdf").exists());
+
+        // Album Save falls back to create_new(true) without overwriting existing doc.pdf.
+        let album = save_copy_with_publish(&source, &dest, "doc.pdf", true, unsupported).unwrap();
+        assert_eq!(album.file_name().unwrap(), "doc (2).pdf");
+        assert_eq!(std::fs::read(dest.join("doc.pdf")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&album).unwrap(), b"album-bytes");
+
+        let part_files = std::fs::read_dir(&dest)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".part")
+            })
+            .count();
+        assert_eq!(part_files, 0);
     }
 
     #[test]

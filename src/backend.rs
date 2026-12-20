@@ -569,10 +569,14 @@ pub enum Command {
     },
     /// Answers the ringing incoming call with the real `<accept>`.
     AnswerCall,
-    /// Declines the ringing incoming call with the real `<reject>`.
-    DeclineCall,
-    /// Ends the current call.
-    HangupCall,
+    /// Declines the ringing incoming call with the given generation with the real `<reject>`.
+    DeclineCall {
+        generation: u64,
+    },
+    /// Ends the current call if it matches the given generation.
+    HangupCall {
+        generation: u64,
+    },
     /// Invites people into the active 1:1 or group call (promoting a 1:1 call).
     InviteToCall {
         chats: Vec<ChatId>,

@@ -8940,28 +8940,39 @@ impl Worker {
                 let locale = self.locale;
 
                 tokio::task::spawn_blocking(move || {
-                    let Some(downloads) = directories::UserDirs::new()
-                        .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
-                    else {
-                        let _ = events.send(Event::Error(
-                            crate::i18n::gettext(locale, "Could not find the Downloads folder.")
-                                .into_owned(),
-                        ));
-                        waker.wake();
-                        return;
-                    };
-                    let event = match save_attachment_directly(&source, &downloads, &name) {
-                        Ok(target) => Event::Info(
-                            crate::i18n::gettext(locale, "Saved to {path}")
-                                .replace("{path}", &target.display().to_string()),
-                        ),
-                        Err(error) => Event::Error(
-                            crate::i18n::gettext(locale, "Could not save the attachment: {error}")
+                    let event = if !in_flatpak()
+                        && let Some(downloads) = directories::UserDirs::new()
+                            .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+                    {
+                        match save_attachment_directly(&source, &downloads, &name) {
+                            Ok(target) => Some(Event::Info(
+                                crate::i18n::gettext(locale, "Saved to {path}")
+                                    .replace("{path}", &target.display().to_string()),
+                            )),
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::PermissionDenied
+                                        | std::io::ErrorKind::ReadOnlyFilesystem
+                                ) =>
+                            {
+                                save_attachment_via_dialog(&source, &name, locale)
+                            }
+                            Err(error) => Some(Event::Error(
+                                crate::i18n::gettext(
+                                    locale,
+                                    "Could not save the attachment: {error}",
+                                )
                                 .replace("{error}", &error.to_string()),
-                        ),
+                            )),
+                        }
+                    } else {
+                        save_attachment_via_dialog(&source, &name, locale)
                     };
-                    let _ = events.send(event);
-                    waker.wake();
+                    if let Some(event) = event {
+                        let _ = events.send(event);
+                        waker.wake();
+                    }
                 });
             }
             Command::SaveAttachmentAs { source, name } => {
@@ -8970,39 +8981,10 @@ impl Worker {
                 let locale = self.locale;
 
                 tokio::task::spawn_blocking(move || {
-                    let mut dialog = rfd::FileDialog::new()
-                        .set_title(crate::i18n::gettext(locale, "Save attachment"))
-                        .set_file_name(&name);
-                    if let Some(downloads) = directories::UserDirs::new()
-                        .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
-                    {
-                        dialog = dialog.set_directory(downloads);
+                    if let Some(event) = save_attachment_via_dialog(&source, &name, locale) {
+                        let _ = events.send(event);
+                        waker.wake();
                     }
-                    // Cancelling the dialog saves nothing and says nothing.
-                    let Some(target) = dialog.save_file() else {
-                        return;
-                    };
-                    let event = match copy_unless_same_file(&source, &target) {
-                        Ok(()) => Event::Info(
-                            crate::i18n::gettext(locale, "Saved {}").replacen(
-                                "{}",
-                                &target
-                                    .file_name()
-                                    .map_or_else(
-                                        || name.clone(),
-                                        |name| name.to_string_lossy().into_owned(),
-                                    )
-                                    .to_string(),
-                                1,
-                            ),
-                        ),
-                        Err(error) => Event::Error(
-                            crate::i18n::gettext(locale, "Could not save the attachment: {error}")
-                                .replace("{error}", &error.to_string()),
-                        ),
-                    };
-                    let _ = events.send(event);
-                    waker.wake();
                 });
             }
             Command::AttachmentMissing {
@@ -14164,14 +14146,13 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
     let trimmed = cleaned.trim_matches(['.', ' ']);
     let (mut stem, extension) = match trimmed.rsplit_once('.') {
         Some((stem, ext)) if !stem.trim_matches(['.', ' ']).is_empty() => {
-            let safe_ext = if !ext.is_empty()
-                && ext.len() <= 16
-                && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                format!(".{ext}")
-            } else {
-                String::new()
-            };
+            let ext = ext.trim_end_matches(['.', ' ']);
+            let safe_ext =
+                if !ext.is_empty() && ext.len() <= 32 && !ext.chars().any(char::is_whitespace) {
+                    format!(".{ext}")
+                } else {
+                    String::new()
+                };
             (stem.to_owned(), safe_ext)
         }
         _ => (trimmed.to_owned(), String::new()),
@@ -14225,6 +14206,50 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
 fn save_attachment_directly(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
     save_album_copy(source, folder, name)
+}
+
+/// Whether the process is running inside a Flatpak sandbox, where direct writes
+/// to the host Downloads folder are blocked and the portal save dialog is used.
+fn in_flatpak() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("FLATPAK_ID").is_some()
+}
+
+/// Opens the native/portal save dialog for `source`, returning the resulting
+/// toast event or `None` if the user cancelled.
+fn save_attachment_via_dialog(
+    source: &Path,
+    name: &str,
+    locale: crate::i18n::Locale,
+) -> Option<Event> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(crate::i18n::gettext(locale, "Save attachment"))
+        .set_file_name(name);
+    if let Some(downloads) =
+        directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+    {
+        dialog = dialog.set_directory(downloads);
+    }
+    // Cancelling the dialog saves nothing and says nothing.
+    let target = dialog.save_file()?;
+    Some(match copy_unless_same_file(source, &target) {
+        Ok(()) => Event::Info(
+            crate::i18n::gettext(locale, "Saved {}").replacen(
+                "{}",
+                &target
+                    .file_name()
+                    .map_or_else(
+                        || name.to_owned(),
+                        |name| name.to_string_lossy().into_owned(),
+                    )
+                    .to_string(),
+                1,
+            ),
+        ),
+        Err(error) => Event::Error(
+            crate::i18n::gettext(locale, "Could not save the attachment: {error}")
+                .replace("{error}", &error.to_string()),
+        ),
+    })
 }
 
 /// Converts optional protocol dimensions and file size into local attachment metadata.
@@ -17125,6 +17150,18 @@ mod tests {
 
         let empty = save_attachment_directly(&source, root.path(), "...").unwrap();
         assert_eq!(empty.file_name().unwrap(), "attachment");
+    }
+
+    #[test]
+    fn save_attachment_directly_preserves_punctuation_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.bin");
+        std::fs::write(&source, b"data").unwrap();
+        let cpp = save_attachment_directly(&source, root.path(), "hello.c++").unwrap();
+        assert_eq!(cpp.file_name().unwrap(), "hello.c++");
+
+        let custom = save_attachment_directly(&source, root.path(), "data.my_format").unwrap();
+        assert_eq!(custom.file_name().unwrap(), "data.my_format");
     }
 
     /// Saving an attachment into its own folder under its own name keeps its bytes.

@@ -12338,10 +12338,12 @@ fn document_bar_button(
         .interact(rect, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    if response.hovered() {
+    theme::reveal_focus(&response);
+    if response.hovered() || response.has_focus() {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, palette.text.gamma_multiply(0.06));
     }
+    theme::focus_outline(ui, response.id, rect.shrink(2.0), 4.0);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,

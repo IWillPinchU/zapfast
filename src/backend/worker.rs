@@ -14125,10 +14125,41 @@ fn is_same_file(source: &Path, target: &Path) -> bool {
     false
 }
 
+/// Publishes `staging` at `{stem}{extension}` or `{stem} ({n}){extension}`
+/// using `publish`, which must refuse to overwrite an existing file atomically
+/// (returning `ErrorKind::AlreadyExists`). On any other error `staging` is
+/// dropped and cleaned up without touching existing files.
+fn publish_unique_with(
+    folder: &Path,
+    stem: &str,
+    extension: &str,
+    mut staging: tempfile::TempPath,
+    mut publish: impl FnMut(
+        tempfile::TempPath,
+        &Path,
+    ) -> std::result::Result<(), tempfile::PathPersistError>,
+) -> std::io::Result<PathBuf> {
+    let mut number = 1usize;
+    loop {
+        let target = if number == 1 {
+            folder.join(format!("{stem}{extension}"))
+        } else {
+            folder.join(format!("{stem} ({number}){extension}"))
+        };
+        match publish(staging, &target) {
+            Ok(()) => return Ok(target),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staging = err.path;
+                number += 1;
+            }
+            Err(err) => return Err(err.error),
+        }
+    }
+}
+
 /// Reserve each destination atomically, including when another save is racing
 /// us. Checking existence before fs::copy could still overwrite a user's file.
 fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
-    use std::io::ErrorKind;
     let raw = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = crate::safety::plain_file_name(raw)
         .chars()
@@ -14176,65 +14207,19 @@ fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<
         }
     };
     let mut input = std::fs::File::open(source)?;
-    let (staging, mut output) = {
-        let mut created = None;
-        let mut last_error = None;
-        for _ in 0..8 {
-            let candidate =
-                folder.join(format!(".zapfast-save.{:016x}.part", rand::random::<u64>()));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    created = Some((candidate, file));
-                    break;
-                }
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        match created {
-            Some(pair) => pair,
-            None => {
-                return Err(last_error.unwrap_or_else(|| {
-                    std::io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        "Could not create a unique staging file",
-                    )
-                }));
-            }
-        }
-    };
-    let _staged = Staged(staging.clone());
-    std::io::copy(&mut input, &mut output)?;
-    output.sync_all()?;
-    drop(output);
-
-    let mut number = 1usize;
-    loop {
-        let target = if number == 1 {
-            folder.join(format!("{stem}{extension}"))
-        } else {
-            folder.join(format!("{stem} ({number}){extension}"))
-        };
-        match std::fs::hard_link(&staging, &target) {
-            Ok(()) => return Ok(target),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
-            Err(error) if error.kind() == ErrorKind::Unsupported => {
-                if target.exists() {
-                    number += 1;
-                } else {
-                    std::fs::rename(&staging, &target)?;
-                    return Ok(target);
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    let mut output = tempfile::Builder::new()
+        .prefix(".zapfast-save.")
+        .suffix(".part")
+        .tempfile_in(folder)?;
+    std::io::copy(&mut input, output.as_file_mut())?;
+    output.as_file_mut().sync_all()?;
+    publish_unique_with(
+        folder,
+        &stem,
+        &extension,
+        output.into_temp_path(),
+        |temp, target| temp.persist_noclobber(target),
+    )
 }
 
 /// Ensures `folder` exists, then saves a uniquely named copy of `source` into it.
@@ -17227,6 +17212,120 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries_after, vec!["doc.pdf"]);
+    }
+
+    #[test]
+    fn publish_unique_with_handles_mid_publish_collision_and_unsupported_error() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Downloads");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        // Simulate another process creating doc.pdf right before publish runs.
+        let mut staged = tempfile::Builder::new()
+            .prefix(".zapfast-save.")
+            .suffix(".part")
+            .tempfile_in(&dest)
+            .unwrap();
+        std::io::Write::write_all(staged.as_file_mut(), b"our-bytes").unwrap();
+        let mut first_attempt = true;
+        let saved = publish_unique_with(
+            &dest,
+            "doc",
+            ".pdf",
+            staged.into_temp_path(),
+            |temp, target| {
+                if first_attempt {
+                    first_attempt = false;
+                    std::fs::write(target, b"other-process").unwrap();
+                }
+                temp.persist_noclobber(target)
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.file_name().unwrap(), "doc (2).pdf");
+        assert_eq!(
+            std::fs::read(dest.join("doc.pdf")).unwrap(),
+            b"other-process"
+        );
+        assert_eq!(std::fs::read(&saved).unwrap(), b"our-bytes");
+
+        // Simulate a filesystem where atomic no-overwrite publish is unsupported:
+        // must fail safely without overwriting doc.pdf or leaving .part files.
+        let mut staged2 = tempfile::Builder::new()
+            .prefix(".zapfast-save.")
+            .suffix(".part")
+            .tempfile_in(&dest)
+            .unwrap();
+        std::io::Write::write_all(staged2.as_file_mut(), b"never-published").unwrap();
+        let err = publish_unique_with(
+            &dest,
+            "doc",
+            ".pdf",
+            staged2.into_temp_path(),
+            |path, _target| {
+                Err(tempfile::PathPersistError {
+                    error: std::io::Error::from(std::io::ErrorKind::Unsupported),
+                    path,
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            std::fs::read(dest.join("doc.pdf")).unwrap(),
+            b"other-process"
+        );
+        let mut entries: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["doc (2).pdf", "doc.pdf"]);
+    }
+
+    #[test]
+    fn save_attachment_directly_preserves_all_files_under_concurrent_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Downloads");
+        let sources: Vec<_> = (0..4)
+            .map(|i| {
+                let p = root.path().join(format!("src-{i}.pdf"));
+                std::fs::write(&p, format!("payload-{i}")).unwrap();
+                p
+            })
+            .collect();
+        let saved: Vec<PathBuf> = std::thread::scope(|s| {
+            let handles: Vec<_> = sources
+                .iter()
+                .map(|src| {
+                    let dest = &dest;
+                    s.spawn(move || save_attachment_directly(src, dest, "race.pdf").unwrap())
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let unique: std::collections::HashSet<_> = saved.iter().collect();
+        assert_eq!(unique.len(), 4);
+        let mut contents: Vec<_> = saved
+            .iter()
+            .map(|p| String::from_utf8(std::fs::read(p).unwrap()).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec!["payload-0", "payload-1", "payload-2", "payload-3"]
+        );
+        let part_files = std::fs::read_dir(&dest)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".part")
+            })
+            .count();
+        assert_eq!(part_files, 0);
     }
 
     /// Saving an attachment into its own folder under its own name keeps its bytes.

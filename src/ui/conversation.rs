@@ -12265,6 +12265,18 @@ fn attachment_name_width(card: f32) -> f32 {
 const DOCUMENT_BAR_HEIGHT: f32 = 38.0;
 const DOCUMENT_PREVIEW_HEIGHT: f32 = 100.0;
 
+/// Returns UVs that cover `area` without distorting `image`, anchoring tall
+/// document previews to the top so page 1's header stays visible.
+fn document_cover_uv(image: Vec2, area: Vec2) -> Rect {
+    let mut uv = wallpaper::cover_uv(image, area);
+    if uv.min.y > 0.0 {
+        let height = uv.height();
+        uv.min.y = 0.0;
+        uv.max.y = height;
+    }
+    uv
+}
+
 /// Extracts the uppercase file extension (e.g. `PDF`, `DOCX`, `MSI`) for the
 /// document card badge and metadata line.
 fn document_extension(file_name: &str) -> Option<String> {
@@ -12417,15 +12429,21 @@ fn document_card(
                     .allocate_exact_size(vec2(card_width, DOCUMENT_PREVIEW_HEIGHT), Sense::hover());
                 if ui.is_rect_visible(thumb_rect) {
                     let uri = thumbnail_uri(ui.ctx(), &message.chat, &message.id, bytes);
-                    egui::Image::new(uri)
-                        .fit_to_exact_size(thumb_rect.size())
-                        .corner_radius(CornerRadius {
-                            nw: 8,
-                            ne: 8,
-                            sw: 0,
-                            se: 0,
-                        })
-                        .paint_at(ui, thumb_rect);
+                    let image = egui::Image::new(uri);
+                    if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                        image.load_for_size(ui.ctx(), thumb_rect.size())
+                    {
+                        image
+                            .uv(document_cover_uv(texture.size, thumb_rect.size()))
+                            .fit_to_exact_size(thumb_rect.size())
+                            .corner_radius(CornerRadius {
+                                nw: 8,
+                                ne: 8,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .paint_at(ui, thumb_rect);
+                    }
                 }
             }
 
@@ -15326,6 +15344,19 @@ END:VCARD"
         let blocked = render(Some(msi), "installer.msi");
         assert!(!blocked.contains(&"Open".to_owned()), "got {blocked:?}");
         assert!(blocked.contains(&"Save as…".to_owned()), "got {blocked:?}");
+    }
+
+    #[test]
+    fn document_cover_uv_preserves_aspect_ratio_from_top_for_tall_pages() {
+        let uv = document_cover_uv(vec2(600.0, 800.0), vec2(300.0, 100.0));
+        assert_eq!(uv.min, pos2(0.0, 0.0));
+        assert!((uv.max.x - 1.0).abs() < 1e-6);
+        assert!((uv.max.y - 0.25).abs() < 1e-6);
+
+        let wide = document_cover_uv(vec2(800.0, 200.0), vec2(200.0, 100.0));
+        assert!((wide.min.y - 0.0).abs() < 1e-6);
+        assert!((wide.max.y - 1.0).abs() < 1e-6);
+        assert!((wide.width() - 0.5).abs() < 1e-6);
     }
 
     #[test]

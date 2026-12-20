@@ -763,17 +763,24 @@ impl Worker {
                 runtime.invite_in_flight = true;
             }
             tokio::spawn(async move {
-                let result = match state {
-                    calls::InviteTarget::AlreadyConnected => unreachable!(),
-                    calls::InviteTarget::RingExisting(roster_jid) => {
-                        handle.ring_participant(&roster_jid).await
+                let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    match state {
+                        calls::InviteTarget::AlreadyConnected => unreachable!(),
+                        calls::InviteTarget::RingExisting(roster_jid) => {
+                            handle.ring_participant(&roster_jid).await
+                        }
+                        calls::InviteTarget::InviteNew => handle.invite_participant(&jid).await,
                     }
-                    calls::InviteTarget::InviteNew => handle.invite_participant(&jid).await,
-                };
+                })
+                .await;
                 let ok = match result {
-                    Ok(()) => true,
-                    Err(error) => {
+                    Ok(Ok(())) => true,
+                    Ok(Err(error)) => {
                         log::warn!("[CALL] could not invite participant: {error}");
+                        false
+                    }
+                    Err(_) => {
+                        log::warn!("[CALL] invite participant timed out");
                         false
                     }
                 };

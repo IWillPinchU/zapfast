@@ -612,13 +612,14 @@ fn add_people_row(
             egui::pos2(rect.left() + 20.0, rect.center().y),
             Vec2::splat(32.0),
         );
+        let picture = app.call_invite_avatar(&candidate.id);
         widgets::paint_avatar(
             ui,
             palette,
             avatar,
             &candidate.name,
             &candidate.id,
-            candidate.picture.as_deref(),
+            picture.as_deref(),
         );
         let left = rect.left() + 44.0;
         let width = (rect.width() - 78.0).max(20.0);

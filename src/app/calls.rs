@@ -40,7 +40,6 @@ pub struct CallPerson {
 pub struct CallInviteCandidate {
     pub id: ChatId,
     pub name: String,
-    pub picture: Option<std::path::PathBuf>,
 }
 
 /// How long a call may stay placing with no word from its worker before the
@@ -228,7 +227,6 @@ impl App {
                             CallInviteCandidate {
                                 id: id.clone(),
                                 name,
-                                picture: None,
                             },
                             None,
                         ),
@@ -256,13 +254,12 @@ impl App {
                             CallInviteCandidate {
                                 id: chat.id.clone(),
                                 name,
-                                picture: None,
                             },
                             Some(timestamp),
                         )
                     });
             }
-            let (mut frequent, mut all) = if needle.is_empty() {
+            let (frequent, all) = if needle.is_empty() {
                 let mut recent: Vec<_> = candidates
                     .iter()
                     .filter_map(|(id, (_, ts))| ts.map(|timestamp| (id.clone(), timestamp)))
@@ -288,11 +285,15 @@ impl App {
                 all.sort_by_key(|c| (crate::util::search_key(&c.name), c.id.clone()));
                 (Vec::new(), all)
             };
-            for candidate in frequent.iter_mut().chain(all.iter_mut()) {
-                candidate.picture = app.avatar(&candidate.id);
-            }
             (frequent, all)
         })
+    }
+
+    /// Fetches a contact's avatar on the active call's account, called only for
+    /// visible rows in the Add people picker so unopened rows never trigger
+    /// profile picture downloads.
+    pub fn call_invite_avatar(&mut self, id: &str) -> Option<std::path::PathBuf> {
+        self.with_call_account(|app| app.avatar(id))
     }
 
     /// Clears a finished call snapshot immediately (e.g. when closing the call

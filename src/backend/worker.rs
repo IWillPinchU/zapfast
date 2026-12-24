@@ -14550,17 +14550,16 @@ fn is_same_file(source: &Path, target: &Path) -> bool {
     let (Ok(source_path), Ok(target_path)) = (source.canonicalize(), target.canonicalize()) else {
         return false;
     };
-    if source_path == target_path {
-        return true;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (std::fs::metadata(source), std::fs::metadata(target)) {
+        if source_path != target_path
+            && let (Ok(a), Ok(b)) = (std::fs::metadata(source), std::fs::metadata(target))
+        {
             return a.dev() == b.dev() && a.ino() == b.ino();
         }
     }
-    false
+    source_path == target_path
 }
 
 /// Publishes `staging` at `{stem}{extension}` or `{stem} ({n}){extension}`

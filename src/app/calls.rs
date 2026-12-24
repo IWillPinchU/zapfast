@@ -1221,13 +1221,14 @@ impl App {
                 }
             }
             Action::InviteToCall(mut chats) => {
-                let allowed = crate::calls::group_calls_enabled()
+                if crate::calls::group_calls_enabled()
                     && !self.call_is_private()
-                    && self
+                    && let Some(generation) = self
                         .call
                         .as_ref()
-                        .is_some_and(|call| call.phase.is_connected());
-                if allowed {
+                        .filter(|call| call.phase.is_connected())
+                        .map(|call| call.generation)
+                {
                     self.with_call_account(|app| {
                         let locked: std::collections::HashSet<&str> = app
                             .chats
@@ -1239,7 +1240,7 @@ impl App {
                     });
                     self.cap_selected_invites(&mut chats);
                     if !chats.is_empty() {
-                        self.send_call_command(Command::InviteToCall { chats });
+                        self.send_call_command(Command::InviteToCall { generation, chats });
                     }
                 }
                 self.reset_call_add_people();
@@ -2127,6 +2128,9 @@ mod tests {
         app.handle_call_update(update(1, CallPhase::Active));
         app.apply(Action::LeaveCallSurface, &ctx);
         assert!(app.call_floating());
+        app.settings.chat_lock_code_hash = Some("synthetic authenticated verifier".into());
+        app.enter_locked_folder();
+        assert!(app.chat_lock_authenticated());
 
         let mut input = egui::RawInput::default();
         input
@@ -2143,8 +2147,54 @@ mod tests {
         assert_eq!(app.pending_window_kind, crate::app::WindowKind::Call);
         assert!(app.reopen);
         assert!(app.call_live(), "call stays active across window switch");
+        assert!(!app.chat_lock_authenticated());
+        assert!(!app.locked_folder);
         app.attach(&ctx);
         assert_eq!(app.window_kind, crate::app::WindowKind::Call);
+    }
+
+    #[test]
+    fn standalone_call_close_shortcut_uses_call_actions_and_shows_errors() {
+        for phase in [CallPhase::Active, CallPhase::Incoming] {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut app, mut commands) = app(directory.path());
+            let ctx = egui::Context::default();
+            app.handle_call_update(update(1, phase));
+            app.pending_window_kind = crate::app::WindowKind::Call;
+            app.attach(&ctx);
+            app.toast_error("Camera could not be opened");
+
+            let modifiers = egui::Modifiers::COMMAND;
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key: egui::Key::W,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            output.textures_delta.clear();
+            assert!(ctx.data(|data| {
+                data.get_temp::<egui::Rect>(crate::ui::toast_close_id(0).with("text"))
+                    .is_some()
+            }));
+            assert!(app.call.is_none());
+            assert!(sent(&mut commands).iter().any(|command| match phase {
+                CallPhase::Incoming => matches!(command, Command::DeclineCall { generation: 1 }),
+                _ => matches!(command, Command::HangupCall { generation: 1 }),
+            }));
+            assert!(
+                !output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&egui::ViewportCommand::Close)
+            );
+        }
     }
 
     #[test]
@@ -2781,7 +2831,7 @@ mod tests {
         assert!(app.call_add_people_selected.is_empty());
         assert!(sent(&mut commands).iter().any(|cmd| matches!(
             cmd,
-            Command::InviteToCall { chats }
+            Command::InviteToCall { generation: 10, chats }
                 if chats == &vec!["15550000002@s.whatsapp.net".to_owned()]
         )));
     }
@@ -2835,7 +2885,7 @@ mod tests {
         );
         assert!(sent(&mut commands).iter().any(|cmd| matches!(
             cmd,
-            Command::InviteToCall { chats } if chats.len() == 2
+            Command::InviteToCall { generation: 11, chats } if chats.len() == 2
         )));
     }
 
@@ -2938,7 +2988,7 @@ mod tests {
         );
         assert!(sent(&mut commands).iter().any(|cmd| matches!(
             cmd,
-            Command::InviteToCall { chats }
+            Command::InviteToCall { chats, .. }
                 if chats == &vec!["15550000003@s.whatsapp.net".to_owned()]
         )));
     }
@@ -3001,7 +3051,7 @@ mod tests {
         );
         assert!(sent(&mut commands).iter().any(|cmd| matches!(
             cmd,
-            Command::InviteToCall { chats } if chats == &vec![disconnected_id.clone()]
+            Command::InviteToCall { chats, .. } if chats == &vec![disconnected_id.clone()]
         )));
     }
 }

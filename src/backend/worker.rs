@@ -8377,7 +8377,7 @@ impl Worker {
                 self.decline_call(generation).await;
             }
             Command::HangupCall { generation } => self.hangup_call(generation).await,
-            Command::InviteToCall { chats } => self.invite_to_call(chats),
+            Command::InviteToCall { generation, chats } => self.invite_to_call(generation, chats),
             Command::SetCallMuted(muted) => self.set_call_muted(muted).await,
             Command::SetCallSpeakerMuted(muted) => self.set_call_speaker_muted(muted),
             Command::SetCallCamera(on) => self.set_call_camera(on).await,
@@ -14708,13 +14708,20 @@ fn save_copy_with_publish(
     std::io::copy(&mut input, output.as_file_mut())?;
     output.as_file_mut().sync_all()?;
     match publish_unique_with(folder, &stem, &extension, output.into_temp_path(), publish) {
-        Err(error)
-            if allow_create_new_fallback && error.kind() == std::io::ErrorKind::Unsupported =>
-        {
+        Err(error) if allow_create_new_fallback && album_publish_unsupported(&error) => {
             copy_unique_create_new(source, folder, &stem, &extension)
         }
         result => result,
     }
+}
+
+fn album_publish_unsupported(error: &std::io::Error) -> bool {
+    // Some Linux filesystems reject the hard-link fallback with EPERM.
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::EPERM) {
+        return true;
+    }
+    error.kind() == std::io::ErrorKind::Unsupported
 }
 
 /// Saves an album attachment to `folder`. Prefers atomic `persist_noclobber`,
@@ -17810,20 +17817,24 @@ mod tests {
         std::fs::write(&source, b"album-bytes").unwrap();
         std::fs::write(dest.join("doc.pdf"), b"existing").unwrap();
 
-        let unsupported = |path: tempfile::TempPath, _target: &Path| {
-            Err(tempfile::PathPersistError {
-                error: std::io::Error::from(std::io::ErrorKind::Unsupported),
-                path,
-            })
+        let publish = |path: tempfile::TempPath, _target: &Path| {
+            #[cfg(target_os = "linux")]
+            let error = std::io::Error::from_raw_os_error(libc::EPERM);
+            #[cfg(not(target_os = "linux"))]
+            let error = std::io::Error::from(std::io::ErrorKind::Unsupported);
+            Err(tempfile::PathPersistError { error, path })
         };
 
-        // Direct Save stays strict and returns Unsupported without creating doc (2).pdf.
-        let strict = save_copy_with_publish(&source, &dest, "doc.pdf", false, unsupported);
+        // Direct Save stays strict without creating doc (2).pdf.
+        let strict = save_copy_with_publish(&source, &dest, "doc.pdf", false, publish);
+        #[cfg(target_os = "linux")]
+        assert_eq!(strict.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(strict.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
         assert!(!dest.join("doc (2).pdf").exists());
 
         // Album Save falls back to create_new(true) without overwriting existing doc.pdf.
-        let album = save_copy_with_publish(&source, &dest, "doc.pdf", true, unsupported).unwrap();
+        let album = save_copy_with_publish(&source, &dest, "doc.pdf", true, publish).unwrap();
         assert_eq!(album.file_name().unwrap(), "doc (2).pdf");
         assert_eq!(std::fs::read(dest.join("doc.pdf")).unwrap(), b"existing");
         assert_eq!(std::fs::read(&album).unwrap(), b"album-bytes");

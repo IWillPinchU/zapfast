@@ -2431,15 +2431,7 @@ impl App {
     /// Updates the linked app while no window exists.
     pub fn window_gone(&mut self) {
         self.flush_open_draft();
-        self.clear_chat_lock_entry();
-        if self.dialog == Some(Dialog::UnlockLockedChats) {
-            self.dialog = None;
-        }
-        if self.locked_folder || self.secret_code_matched() {
-            self.close_locked_folder();
-            self.search.clear();
-            self.search_hits.clear();
-        }
+        self.end_window_chat_lock_session();
         self.window_hidden = true;
         self.window_focused = false;
         self.hide_intent = false;
@@ -6214,6 +6206,18 @@ impl App {
         self.conversations.get(source)?.message(target)
     }
 
+    fn end_window_chat_lock_session(&mut self) {
+        self.clear_chat_lock_entry();
+        if self.dialog == Some(Dialog::UnlockLockedChats) {
+            self.dialog = None;
+        }
+        if self.locked_folder || self.secret_code_matched() || self.chat_lock_session.is_some() {
+            self.close_locked_folder();
+            self.search.clear();
+            self.search_hits.clear();
+        }
+    }
+
     fn close_locked_folder(&mut self) {
         self.locked_folder = false;
         self.chat_lock_session = None;
@@ -8197,6 +8201,14 @@ impl App {
         }
     }
 
+    fn reopen_as_call_window(&mut self) {
+        // The shell skips window_gone when one window immediately replaces another.
+        self.end_window_chat_lock_session();
+        self.pending_window_kind = WindowKind::Call;
+        self.reopen = true;
+        self.ignore_window_close = true;
+    }
+
     /// What must happen in every pass of an open window, including the
     /// passes eframe runs without `ui` for a minimized or covered one. Call it
     /// from `eframe::App::logic`, after [`Self::background_frame`].
@@ -8327,9 +8339,7 @@ impl App {
                     {
                         self.apply(Action::LeaveCallSurface, ctx);
                     }
-                    self.pending_window_kind = WindowKind::Call;
-                    self.reopen = true;
-                    self.ignore_window_close = true;
+                    self.reopen_as_call_window();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else if close_requested
                     && !self.quit_requested
@@ -8341,9 +8351,7 @@ impl App {
                         && !ctx.embed_viewports()
                         && !self.call_chat_is_locked()
                     {
-                        self.pending_window_kind = WindowKind::Call;
-                        self.reopen = true;
-                        self.ignore_window_close = true;
+                        self.reopen_as_call_window();
                     } else if self.keeps_running_on_close() {
                         self.hide_intent = true;
                     }
@@ -11635,9 +11643,7 @@ impl App {
                         && !ctx.embed_viewports()
                         && !self.call_chat_is_locked()
                     {
-                        self.pending_window_kind = WindowKind::Call;
-                        self.reopen = true;
-                        self.ignore_window_close = true;
+                        self.reopen_as_call_window();
                     } else {
                         self.hide_intent = true;
                     }

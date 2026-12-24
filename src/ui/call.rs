@@ -749,6 +749,7 @@ fn add_people_panel(
             .layout(Layout::top_down(Align::Min)),
         |ui| {
             ui.set_width(body.width());
+            ui.set_clip_rect(ui.clip_rect().intersect(body));
             ui.horizontal(|ui| {
                 if has_group {
                     let back = gettext(locale, "Back");
@@ -807,10 +808,16 @@ fn add_people_panel(
             );
             theme::reveal_focus_in(ui, &search);
             if !selected_labels.is_empty() {
+                let submit_height = 34.0;
+                let list_reserve = 64.0;
+                let below_chips =
+                    submit_height + list_reserve + 16.0 + 2.0 * ui.spacing().item_spacing.y;
                 ui.add_space(6.0);
+                let chips_height = (ui.available_height() - below_chips).clamp(26.0, 64.0);
                 egui::ScrollArea::vertical()
                     .id_salt("call-add-people-chips")
-                    .max_height(64.0)
+                    .max_height(chips_height)
+                    .min_scrolled_height(0.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -891,7 +898,7 @@ fn add_people_panel(
                 ui.add_space(8.0);
                 let add_label = gettext(locale, "Add to call");
                 let (btn_rect, btn_resp) =
-                    ui.allocate_exact_size(vec2(body.width(), 34.0), egui::Sense::click());
+                    ui.allocate_exact_size(vec2(body.width(), submit_height), egui::Sense::click());
                 let btn_resp = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 theme::reveal_focus(&btn_resp);
                 btn_resp.widget_info(|| {
@@ -918,10 +925,11 @@ fn add_people_panel(
             }
             ui.add_space(8.0);
 
-            let list_height = ui.available_height().max(48.0);
+            let list_height = ui.available_height().max(0.0);
             egui::ScrollArea::vertical()
                 .id_salt("call-add-people-list")
                 .max_height(list_height)
+                .min_scrolled_height(0.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if frequent.is_empty() && all.is_empty() {
@@ -1500,7 +1508,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 app.actions
                     .push(Action::UpdateCallGeometry { compact, size, pos });
             }
-            super::keys::handle_call_window(app, ui.ctx(), Some(close_action));
+            super::keys::handle_call_window(app, ui.ctx(), close_action);
             if !egui::Popup::is_any_open(ui.ctx())
                 && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
@@ -1535,6 +1543,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
 pub fn floating_root(app: &mut App, ui: &mut egui::Ui) {
     if !app.call_window_open() {
         return;
+    }
+    if let Some(close_action) = app.call.as_ref().map(call_close_action) {
+        super::keys::handle_call_window(app, ui.ctx(), close_action);
     }
     let compact = app.call_floating();
     if !compact {
@@ -3298,7 +3309,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    super::super::keys::handle_call_window(app, ui.ctx(), Some(Action::HangupCall));
+                    super::super::keys::handle_call_window(app, ui.ctx(), Action::HangupCall);
                 },
             );
             out.textures_delta.clear();
@@ -3624,13 +3635,14 @@ mod tests {
         ctx.enable_accesskit();
         ctx.set_embed_viewports(true);
         crate::theme::install(&ctx);
+        app.settings.custom_titlebar = true;
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, CALL_WINDOW_MIN)),
             ..Default::default()
         };
-        let mut out = ctx.run_ui(input.clone(), |ui| show(&mut app, ui.ctx()));
+        let mut out = ctx.run_ui(input.clone(), |ui| floating_root(&mut app, ui));
         out.textures_delta.clear();
-        let mut out = ctx.run_ui(input, |ui| show(&mut app, ui.ctx()));
+        let mut out = ctx.run_ui(input, |ui| floating_root(&mut app, ui));
         out.textures_delta.clear();
 
         assert!(
@@ -3649,6 +3661,20 @@ mod tests {
         };
         let add_to_call = find_bounds("Add to call").expect("Add to call button must be visible");
         let hang_up = find_bounds("Hang up").expect("Hang up button must be visible");
+        let list_clip = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Frequently contacted" => {
+                    Some(shape.clip_rect)
+                }
+                _ => None,
+            })
+            .expect("the contact list must have space to draw");
+        assert!(
+            f64::from(list_clip.bottom()) <= hang_up.y0 + 1.0,
+            "contact list overlaps bottom controls: {list_clip:?} {hang_up:?}"
+        );
         assert!(
             add_to_call.y1 <= f64::from(CALL_WINDOW_MIN.y) + 1.0
                 && add_to_call.y1 <= hang_up.y0 + 1.0,

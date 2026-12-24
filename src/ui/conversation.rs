@@ -12316,12 +12316,22 @@ fn document_badge(ui: &mut egui::Ui, palette: &Palette, ext: Option<&str>) {
         theme::paint_icon(ui, Icon::FileText, slot, 18.0, palette.accent);
         return;
     };
-    let fill = match ext {
-        "PDF" => egui::Color32::from_rgb(220, 68, 70),
-        "DOC" | "DOCX" | "RTF" | "ODT" => egui::Color32::from_rgb(47, 122, 214),
-        "XLS" | "XLSX" | "CSV" | "ODS" => egui::Color32::from_rgb(46, 160, 88),
-        "PPT" | "PPTX" | "ODP" => egui::Color32::from_rgb(218, 108, 46),
-        _ => palette.secondary,
+    let white = egui::Color32::WHITE;
+    let black = egui::Color32::BLACK;
+    let (fill, foreground) = match ext {
+        "PDF" => (egui::Color32::from_rgb(220, 68, 70), white),
+        "DOC" | "DOCX" | "RTF" | "ODT" => (egui::Color32::from_rgb(47, 122, 214), white),
+        "XLS" | "XLSX" | "CSV" | "ODS" => (egui::Color32::from_rgb(46, 160, 88), white),
+        "PPT" | "PPTX" | "ODP" => (egui::Color32::from_rgb(218, 108, 46), white),
+        _ => {
+            let fill = palette.secondary;
+            let foreground = if theme::contrast(fill, white) >= theme::contrast(fill, black) {
+                white
+            } else {
+                black
+            };
+            (fill, foreground)
+        }
     };
     let rect = slot.shrink2(vec2(2.0, 2.0));
     let fold = 9.0;
@@ -12351,7 +12361,7 @@ fn document_badge(ui: &mut egui::Ui, palette: &Palette, ext: Option<&str>) {
         egui::Align2::CENTER_CENTER,
         label,
         theme::semibold(font_size),
-        egui::Color32::WHITE,
+        foreground,
     );
 }
 

@@ -63,8 +63,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     if app.window_kind == crate::app::WindowKind::Call {
-        keys::handle_call_window(app, ctx, None);
         call::floating_root(app, ui);
+        toasts(app, ctx);
         focus_ring(app, ctx);
         announce(app, ctx);
         return;
@@ -725,13 +725,18 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
     let mut actions = Vec::new();
     // Stay clear of the composer: an error waiting to be dismissed must not
     // cover the send button.
-    let bottom = ctx
-        .data(|data| data.get_temp::<egui::Rect>(composer_rect_id()))
-        .map_or(20.0, |composer| {
-            ctx.content_rect().bottom() - composer.top() + 12.0
-        });
+    let (anchor, offset) = if app.window_kind == crate::app::WindowKind::Call {
+        (Align2::RIGHT_TOP, vec2(-12.0, 46.0))
+    } else {
+        let bottom = ctx
+            .data(|data| data.get_temp::<egui::Rect>(composer_rect_id()))
+            .map_or(20.0, |composer| {
+                ctx.content_rect().bottom() - composer.top() + 12.0
+            });
+        (Align2::RIGHT_BOTTOM, vec2(-20.0, -bottom))
+    };
     egui::Area::new(egui::Id::unique("toasts"))
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -bottom))
+        .anchor(anchor, offset)
         .order(egui::Order::Tooltip)
         .interactable(has_error)
         .show(ctx, |ui| {

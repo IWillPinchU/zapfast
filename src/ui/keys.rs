@@ -47,7 +47,7 @@ fn camera_keys(app: &mut App, ctx: &egui::Context) {
 
 /// Handles window-level shortcuts (Quit, Lock, Close, Zoom) for call windows
 /// without enabling chat-navigation or message shortcuts.
-pub(super) fn handle_call_window(app: &mut App, ctx: &egui::Context, close_action: Option<Action>) {
+pub(super) fn handle_call_window(app: &mut App, ctx: &egui::Context, close_action: Action) {
     if ctx.input_mut(take_quit) {
         app.actions.push(Action::Quit);
     }
@@ -60,7 +60,7 @@ pub(super) fn handle_call_window(app: &mut App, ctx: &egui::Context, close_actio
             actions.push(Action::LockApp);
         }
         if input.consume_key(Modifiers::COMMAND, Key::W) {
-            actions.push(close_action.unwrap_or(Action::CloseWindow));
+            actions.push(close_action);
         }
         if input.consume_key(Modifiers::COMMAND, Key::Plus)
             || input.consume_key(Modifiers::COMMAND, Key::Equals)

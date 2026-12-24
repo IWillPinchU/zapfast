@@ -598,7 +598,7 @@ impl Worker {
         }
     }
 
-    pub(super) fn invite_to_call(&mut self, chats: Vec<ChatId>) {
+    pub(super) fn invite_to_call(&mut self, generation: u64, chats: Vec<ChatId>) {
         if !calls::group_calls_enabled() {
             self.emit(Event::Error(
                 crate::i18n::gettext(self.locale, "Group calls are turned off in this build")
@@ -613,6 +613,9 @@ impl Worker {
             ));
             return;
         };
+        if runtime.call.generation() != generation {
+            return;
+        }
         if !runtime.call.phase().is_connected() {
             self.emit(Event::Error(
                 crate::i18n::gettext(self.locale, "Wait for the call to connect first")
@@ -628,8 +631,11 @@ impl Worker {
             return;
         }
         let me = self.me();
-        let mut seen: std::collections::HashSet<String> =
-            runtime.pending_invites.iter().cloned().collect();
+        let mut seen: std::collections::HashSet<String> = runtime
+            .pending_invites
+            .iter()
+            .map(|id| self.canonical_str(id))
+            .collect();
         let mut queued = 0usize;
         let mut blocked = false;
         let mut to_push = Vec::new();
@@ -705,7 +711,7 @@ impl Worker {
                 }
                 None => return,
             };
-            let Some(canonical) = next else {
+            let Some(queued) = next else {
                 if let Some(runtime) = self.call.as_mut() {
                     runtime.pending_invites.clear();
                 }
@@ -714,6 +720,7 @@ impl Worker {
             if let Some(runtime) = self.call.as_mut() {
                 runtime.pending_invites.pop_front();
             }
+            let canonical = self.canonical_str(&queued);
             let InviteEligibility::Allowed(jid) = self.invite_eligibility(&canonical, &me) else {
                 continue;
             };
@@ -2820,6 +2827,10 @@ mod tests {
         let generation = call.generation();
         worker.call = Some(CallRuntime::new(call, None));
 
+        worker.invite_to_call(
+            generation.wrapping_add(1),
+            vec!["15550000103@s.whatsapp.net".into()],
+        );
         assert!(
             !worker.decline_call(generation.wrapping_add(1)).await,
             "stale decline must be ignored by the generation guard"

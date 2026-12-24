@@ -577,8 +577,9 @@ pub enum Command {
     HangupCall {
         generation: u64,
     },
-    /// Invites people into the active 1:1 or group call (promoting a 1:1 call).
+    /// Invites people into the matching active call (promoting a 1:1 call).
     InviteToCall {
+        generation: u64,
         chats: Vec<ChatId>,
     },
     /// Mutes or unmutes the current call's microphone through the engine.

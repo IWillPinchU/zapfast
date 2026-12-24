@@ -64,7 +64,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if app.window_kind == crate::app::WindowKind::Call {
         call::floating_root(app, ui);
-        toasts(app, ctx);
         focus_ring(app, ctx);
         announce(app, ctx);
         return;
@@ -711,9 +710,9 @@ pub fn toast_close_id(index: usize) -> egui::Id {
     egui::Id::unique(("toast-close", index))
 }
 
-fn toasts(app: &mut App, ctx: &egui::Context) {
+fn toasts(app: &mut App, ctx: &egui::Context) -> Option<egui::Rect> {
     if app.toasts.is_empty() {
-        return;
+        return None;
     }
     let palette = app.palette;
     let lifetime = crate::app::INFO_TOAST_LIFETIME.as_secs_f32();
@@ -735,7 +734,7 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
             });
         (Align2::RIGHT_BOTTOM, vec2(-20.0, -bottom))
     };
-    egui::Area::new(egui::Id::unique("toasts"))
+    let area = egui::Area::new(egui::Id::unique("toasts"))
         .anchor(anchor, offset)
         .order(egui::Order::Tooltip)
         .interactable(has_error)
@@ -817,16 +816,22 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
                                         if close.clicked() {
                                             actions.push(Action::DismissToast(index));
                                         }
-                                        if theme::icon_button(
+                                        let copy = theme::icon_button(
                                             ui,
                                             Icon::Copy,
                                             14.0,
                                             palette.secondary,
                                             palette.text,
                                             &crate::i18n::gettext(app.locale, "Copy this message"),
-                                        )
-                                        .clicked()
-                                        {
+                                        );
+                                        #[cfg(test)]
+                                        ui.ctx().data_mut(|data| {
+                                            data.insert_temp(
+                                                toast_close_id(index).with("copy"),
+                                                copy.rect,
+                                            );
+                                        });
+                                        if copy.clicked() {
                                             actions.push(Action::CopyText(toast.message.clone()));
                                         }
                                     },
@@ -837,6 +842,7 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
             }
         });
     app.actions.extend(actions);
+    has_error.then_some(area.response.rect)
 }
 
 /// Draggable space across the top of the linking and lock screens, which

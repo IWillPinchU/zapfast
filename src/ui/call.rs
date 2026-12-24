@@ -1413,7 +1413,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         let (inner_rect, _) =
                             ui.allocate_exact_size(tile_size, egui::Sense::hover());
                         ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                            floating_contents(ui, app);
+                            floating_contents(ui, app, None);
                         });
                     });
             });
@@ -1524,7 +1524,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 .frame(Frame::NONE)
                 .show(ui, |ui| {
                     if compact {
-                        floating_contents(ui, app);
+                        floating_contents(ui, app, None);
                     } else {
                         full_contents(app, ui, ui.max_rect(), false);
                     }
@@ -1541,6 +1541,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
 /// Fills a standalone [`crate::app::WindowKind::Call`] window when the main
 /// chat window was closed during a call.
 pub fn floating_root(app: &mut App, ui: &mut egui::Ui) {
+    // The compact window handles raw presses for dragging. Give it the toast
+    // area's current bounds before it reads those presses.
+    let toast_area = super::toasts(app, ui.ctx());
     if !app.call_window_open() {
         return;
     }
@@ -1571,7 +1574,7 @@ pub fn floating_root(app: &mut App, ui: &mut egui::Ui) {
         .frame(Frame::NONE)
         .show(ui, |ui| {
             if compact {
-                floating_contents(ui, app);
+                floating_contents(ui, app, toast_area);
             } else {
                 full_contents(app, ui, ui.max_rect(), false);
             }
@@ -1591,7 +1594,7 @@ fn compact_local_preview_rect(area: Rect, image_size: Vec2) -> Rect {
 /// calls: remote video (or caller avatar), optional mirrored self preview,
 /// caller name and timer, pin toggle, and quick controls (mute, camera, expand,
 /// hang up). Scales smoothly as the window is resized.
-fn floating_contents(ui: &mut egui::Ui, app: &mut App) {
+fn floating_contents(ui: &mut egui::Ui, app: &mut App, toast_area: Option<Rect>) {
     let Some(call) = app.call.clone() else {
         return;
     };
@@ -1669,7 +1672,10 @@ fn floating_contents(ui: &mut egui::Ui, app: &mut App) {
     });
     let inside = hover_pos.is_some_and(|pos| area.contains(pos));
     let over_controls = hover_pos.is_some_and(|pos| {
-        close_rect.contains(pos) || pin_rect.contains(pos) || (show_pill && pill_rect.contains(pos))
+        close_rect.contains(pos)
+            || pin_rect.contains(pos)
+            || (show_pill && pill_rect.contains(pos))
+            || toast_area.is_some_and(|rect| rect.contains(pos))
     });
     let hover_id = egui::Id::unique(FLOATING_VIEWPORT).with("hover-idle");
     let last_active = ui.ctx().data_mut(|data| {

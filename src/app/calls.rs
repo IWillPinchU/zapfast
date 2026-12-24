@@ -2198,6 +2198,71 @@ mod tests {
     }
 
     #[test]
+    fn compact_call_toast_buttons_do_not_start_window_drag() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = app(directory.path());
+        let ctx = egui::Context::default();
+        app.handle_call_update(update(1, CallPhase::Active));
+        app.pending_window_kind = crate::app::WindowKind::Call;
+        app.call_surface_hidden = true;
+        app.attach(&ctx);
+        ctx.set_embed_viewports(false);
+        let message = "Camera could not be opened";
+        app.toast_error(message);
+
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        crate::ui::call::FLOATING_DEFAULT,
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let mut click = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let down = frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            let up = frame(vec![button(false)]);
+            (down, up)
+        };
+        let started_drag = |output: &egui::FullOutput| {
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::StartDrag)
+        };
+        let dismiss = crate::ui::toast_close_id(0);
+        let button_center = |id| {
+            ctx.data(|data| data.get_temp::<egui::Rect>(id))
+                .unwrap()
+                .center()
+        };
+        let (down, up) = click(button_center(dismiss.with("copy")));
+        assert!(!started_drag(&down));
+        assert!(up.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == message)
+        }));
+
+        let (down, _) = click(button_center(dismiss));
+        assert!(!started_drag(&down));
+        let (down, _) = click(egui::pos2(30.0, 90.0));
+        assert!(started_drag(&down));
+        assert!(app.toasts.iter().all(|toast| toast.message != message));
+    }
+
+    #[test]
     fn closing_standalone_call_window_hangs_up_call() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());

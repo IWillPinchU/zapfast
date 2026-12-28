@@ -11895,11 +11895,27 @@ mod tests {
             let id = format!("card-{index}");
             let conversation = app.conversations.get_mut(chat).unwrap();
             conversation.messages.retain(|message| message.id == id);
+            let document = matches!(conversation.messages[0].content, Content::Document { .. });
             render(&mut app, &ctx);
             render(&mut app, &ctx);
             let bubble = crate::ui::conversation::bubble_id(chat, &id);
             let rect = |part: egui::Id| ctx.data(|data| data.get_temp::<egui::Rect>(part));
             let whole = rect(bubble.with("rect")).expect("the card is drawn");
+            if document {
+                let card = rect(bubble.with("card")).expect("document card bounds");
+                let button: egui::Id = ctx
+                    .data(|data| data.get_temp(bubble.with("document-download")))
+                    .expect("the document has a download button");
+                let response = ctx
+                    .read_response(button)
+                    .expect("the document button is drawn");
+                assert!(whole.contains_rect(card));
+                assert!((response.rect.width() - card.width()).abs() < 1.0);
+                assert!((response.rect.bottom() - card.bottom()).abs() < 1.0);
+                assert_eq!(response.sense.senses_click(), leads_on);
+                assert!(rect(bubble.with(("card-button", 0usize)).with("rect")).is_none());
+                continue;
+            }
             let button = bubble.with(("card-button", 0usize));
             let foot = rect(button.with("rect")).expect("its button is drawn");
             assert!((foot.width() - whole.width()).abs() < 1.0, "{page} {index}");

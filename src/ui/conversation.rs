@@ -13926,15 +13926,21 @@ fn document_card(
                 }
                 None => {
                     let download_label = crate::i18n::gettext(view.locale, "Download");
-                    if document_bar_button(
+                    let download = document_bar_button(
                         ui,
                         &palette,
                         bar_rect,
                         base_id.with("download"),
                         &download_label,
-                    )
-                    .clicked()
-                    {
+                    );
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(
+                            bubble_id(&view.chat.id, &message.id).with("document-download"),
+                            download.id,
+                        );
+                    });
+                    if download.clicked() {
                         manual_download = true;
                         actions.push(Action::Download {
                             manual: true,

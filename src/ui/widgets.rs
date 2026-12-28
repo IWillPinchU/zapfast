@@ -130,8 +130,10 @@ pub fn line_aligned(
     if max_rows == 1 && single.chars().any(bidi::is_strong_rtl) {
         return rtl_line(ui, text, single, font, color, width);
     }
-    let mut job = egui::text::LayoutJob::default();
-    job.halign = halign;
+    let mut job = egui::text::LayoutJob {
+        halign,
+        ..Default::default()
+    };
     job.wrap.max_width = width;
     job.wrap.max_rows = max_rows;
     // Break anywhere for single-line ellipsis; wrap multi-line text at words.

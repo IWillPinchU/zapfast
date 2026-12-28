@@ -585,7 +585,7 @@ fn participants_panel(
                     ui.painter()
                         .circle_filled(icon_rect.center(), 16.0, palette.surface_active);
                     theme::paint_icon(ui, Icon::UserPlus, icon_rect, 16.0, palette.text);
-                    ui.painter().text(
+                    ui.painter().bidi_text(
                         egui::pos2(row_rect.left() + 46.0, row_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         row_label.as_ref(),
@@ -710,7 +710,7 @@ fn participant_row(
         ui.painter()
             .rect_filled(btn_rect, egui::CornerRadius::same(14), fill);
         theme::focus_outline(ui, resp.id, btn_rect, 14.0);
-        ui.painter().text(
+        ui.painter().bidi_text(
             btn_rect.center(),
             egui::Align2::CENTER_CENTER,
             ring_label.as_ref(),
@@ -892,7 +892,7 @@ fn add_people_panel(
                                         ),
                                         palette.on_accent,
                                     );
-                                    ui.painter().text(
+                                    ui.painter().bidi_text(
                                         egui::pos2(chip_rect.right() - 10.0, chip_rect.center().y),
                                         egui::Align2::CENTER_CENTER,
                                         "×",
@@ -924,7 +924,7 @@ fn add_people_panel(
                 ui.painter()
                     .rect_filled(btn_rect, egui::CornerRadius::same(8), bg);
                 theme::focus_outline(ui, btn_resp.id, btn_rect, 8.0);
-                ui.painter().text(
+                ui.painter().bidi_text(
                     btn_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     add_label.as_ref(),
@@ -1627,11 +1627,12 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     app.actions.push(Action::LeaveCallSurface);
                 }
             }
+            let toast_area = super::toasts(app, ui.ctx(), true);
             egui::CentralPanel::default()
                 .frame(Frame::NONE)
                 .show(ui, |ui| {
                     if compact {
-                        floating_contents(ui, app, None);
+                        floating_contents(ui, app, toast_area);
                     } else {
                         full_contents(app, ui, ui.max_rect(), false);
                     }
@@ -1650,7 +1651,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
 pub fn floating_root(app: &mut App, ui: &mut egui::Ui) {
     // The compact window handles raw presses for dragging. Give it the toast
     // area's current bounds before it reads those presses.
-    let toast_area = super::toasts(app, ui.ctx());
+    let toast_area = super::toasts(app, ui.ctx(), true);
     if !app.call_window_open() {
         return;
     }
@@ -1889,12 +1890,12 @@ fn floating_contents(ui: &mut egui::Ui, app: &mut App, toast_area: Option<Rect>)
 
     if has_remote_video {
         if draw_alpha > 0.01 {
-            let name = ui.painter().layout_no_wrap(
+            let name = ui.painter().bidi_layout_no_wrap(
                 peer.clone(),
                 theme::semibold(12.5),
                 Color32::WHITE.gamma_multiply(draw_alpha),
             );
-            let line = ui.painter().layout_no_wrap(
+            let line = ui.painter().bidi_layout_no_wrap(
                 status_str.clone(),
                 theme::medium(11.5),
                 Color32::WHITE.gamma_multiply(draw_alpha),
@@ -2006,7 +2007,7 @@ fn floating_contents(ui: &mut egui::Ui, app: &mut App, toast_area: Option<Rect>)
         if controls_interactive {
             close_res = close_res
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(close_tip.as_ref());
+                .bidi_hover_text(close_tip.as_ref());
         }
         let close_hovered = controls_interactive && close_res.hovered();
         let close_fill = if close_hovered {
@@ -3573,7 +3574,7 @@ mod tests {
     }
 
     #[test]
-    fn secondary_call_window_input_sets_window_input_flag() {
+    fn secondary_call_window_tracks_input_and_shows_errors() {
         let root = tempfile::tempdir().unwrap();
         let mut app = App::headless(
             crate::paths::AppDirs::under(root.path()),
@@ -3602,6 +3603,8 @@ mod tests {
         });
         let ctx = egui::Context::default();
         ctx.set_embed_viewports(false);
+        crate::theme::install(&ctx);
+        app.toast_error("Camera could not be opened");
         let mut out = ctx.run_ui(
             egui::RawInput {
                 events: vec![egui::Event::PointerMoved(egui::pos2(20.0, 20.0))],
@@ -3614,6 +3617,10 @@ mod tests {
         out.textures_delta.clear();
         assert!(take_window_input(&ctx));
         assert!(!take_window_input(&ctx));
+        assert!(ctx.data(|data| {
+            data.get_temp::<Rect>(super::super::toast_close_id(0).with("text"))
+                .is_some()
+        }));
     }
 
     #[test]
@@ -3681,7 +3688,7 @@ mod tests {
                 .iter()
                 .filter_map(|(_, node)| node.label().or_else(|| node.value()))
                 .collect();
-            for expected in ["Add people", "Mute", "Hang up", "Alice"] {
+            for expected in ["Add people", "Mute", "Hang up", "Alice", "Add to call"] {
                 let node = tree
                     .nodes
                     .iter()
@@ -3715,20 +3722,18 @@ mod tests {
                         .flatten()
                 })
             };
-            if let (Some(hang_up), Some(add_btn)) =
-                (find_bounds("Hang up"), find_bounds("Add to call"))
-            {
-                if size.x < 600.0 {
-                    assert!(
-                        hang_up.y0 >= add_btn.y1 - 1.0,
-                        "Hang up overlaps stacked panel at {size:?}: hang_up={hang_up:?} add_btn={add_btn:?}"
-                    );
-                } else {
-                    assert!(
-                        hang_up.x1 <= add_btn.x0 + 1.0,
-                        "Hang up overlaps side panel at {size:?}: hang_up={hang_up:?} add_btn={add_btn:?}"
-                    );
-                }
+            let hang_up = find_bounds("Hang up").expect("Hang up button bounds");
+            let add_btn = find_bounds("Add to call").expect("Add to call button bounds");
+            if size.x < 600.0 {
+                assert!(
+                    hang_up.y0 >= add_btn.y1 - 1.0,
+                    "Hang up overlaps stacked panel at {size:?}: hang_up={hang_up:?} add_btn={add_btn:?}"
+                );
+            } else {
+                assert!(
+                    hang_up.x1 <= add_btn.x0 + 1.0,
+                    "Hang up overlaps side panel at {size:?}: hang_up={hang_up:?} add_btn={add_btn:?}"
+                );
             }
         }
     }

@@ -118,7 +118,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         dialogs::show(app, ctx);
         overlay::finish(ctx);
         update::show(app, ctx);
-        toasts(app, ctx);
+        toasts(app, ctx, false);
         focus_ring(app, ctx);
         announce(app, ctx);
         window_chrome(app, ui);
@@ -151,7 +151,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     viewfinder::show(app, ctx);
     overlay::finish(ctx);
     drop_target(app, ctx);
-    toasts(app, ctx);
+    toasts(app, ctx, false);
     focus_ring(app, ctx);
     announce(app, ctx);
     window_chrome(app, ui);
@@ -745,7 +745,7 @@ pub fn toast_close_id(index: usize) -> egui::Id {
     egui::Id::unique(("toast-close", index))
 }
 
-fn toasts(app: &mut App, ctx: &egui::Context) -> Option<egui::Rect> {
+fn toasts(app: &mut App, ctx: &egui::Context, call_window: bool) -> Option<egui::Rect> {
     if app.toasts.is_empty() {
         return None;
     }
@@ -759,7 +759,7 @@ fn toasts(app: &mut App, ctx: &egui::Context) -> Option<egui::Rect> {
     let mut actions = Vec::new();
     // Stay clear of the composer: an error waiting to be dismissed must not
     // cover the send button.
-    let (anchor, offset) = if app.window_kind == crate::app::WindowKind::Call {
+    let (anchor, offset) = if call_window {
         if app.locale.rtl() {
             (Align2::LEFT_TOP, vec2(12.0, 46.0))
         } else {

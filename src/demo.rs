@@ -15304,12 +15304,13 @@ mod tests {
 
             let (_, drawn) = painted_texts_in(locale, "call-strip");
             let button = painted_rect(&drawn, &gettext(locale, "Return to the call"));
+            let redacted = gettext(locale, "Locked chat");
             let name = drawn
                 .iter()
                 .find(|(text, rect)| {
-                    text == SAMPLES[0].name && rect.y_range().contains(button.center().y)
+                    text == redacted.as_ref() && rect.y_range().contains(button.center().y)
                 })
-                .expect("the strip's name")
+                .expect("the strip's redacted name")
                 .1;
             assert!(
                 from_reading_start(locale, name) < from_reading_start(locale, button),

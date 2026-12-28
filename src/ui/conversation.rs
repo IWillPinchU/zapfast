@@ -11987,7 +11987,6 @@ fn card_buttons(ui: &egui::Ui, view: &View<'_>, message: &Message) -> Vec<CardBu
     let button = |label, action| vec![CardButton::new(label, action)];
     match &message.content {
         Content::Contact { .. } => contact_buttons(ui, view, message),
-        Content::Document { media, .. } => file_buttons(view, message, media),
         // Drawn as a file until it has a frame to show.
         Content::Video {
             media, note: false, ..
@@ -13675,7 +13674,7 @@ fn document_badge(ui: &mut egui::Ui, palette: &Palette, ext: Option<&str>) {
     ));
     let label: String = ext.chars().take(4).collect();
     let font_size = if label.len() >= 4 { 8.5 } else { 10.0 };
-    ui.painter().text(
+    ui.painter().bidi_text(
         pos2(rect.center().x, rect.center().y + 5.0),
         egui::Align2::CENTER_CENTER,
         label,
@@ -13702,7 +13701,7 @@ fn document_bar_button(
             .rect_filled(rect, CornerRadius::ZERO, palette.text.gamma_multiply(0.06));
     }
     theme::focus_outline(ui, response.id, rect.shrink(2.0), 4.0);
-    ui.painter().text(
+    ui.painter().bidi_text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         label,
@@ -13726,6 +13725,7 @@ fn document_card(
     actions: &mut Vec<Action>,
 ) {
     let palette = view.palette;
+    let rtl = view.locale.rtl();
     let card_width = width.max(0.0);
     let inner_width = (card_width - 20.0).max(0.0);
     let ext = document_extension(file_name);
@@ -13771,12 +13771,13 @@ fn document_card(
                     ui.set_width(inner_width);
                     ui.allocate_ui_with_layout(
                         vec2(inner_width, 46.0 + taller),
-                        Layout::left_to_right(egui::Align::Center),
+                        super::mirror::start_to_end(rtl, Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             document_badge(ui, &palette, ext.as_deref());
                             ui.add_space(10.0);
-                            ui.vertical(|ui| {
+                            let alignment = if rtl { Align::Max } else { Align::Min };
+                            ui.with_layout(Layout::top_down(alignment), |ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.set_width(name_width);
                                 let (_, rect) = ui.allocate_space(name.size());
@@ -13814,11 +13815,16 @@ fn document_card(
                             Rect::from_min_max(bar_rect.min, pos2(mid_x - 0.5, bar_rect.max.y));
                         let right_rect =
                             Rect::from_min_max(pos2(mid_x + 0.5, bar_rect.min.y), bar_rect.max);
+                        let (open_rect, save_rect) = if rtl {
+                            (right_rect, left_rect)
+                        } else {
+                            (left_rect, right_rect)
+                        };
                         let open_label = crate::i18n::gettext(view.locale, "Open");
                         if document_bar_button(
                             ui,
                             &palette,
-                            left_rect,
+                            open_rect,
                             base_id.with("open"),
                             &open_label,
                         )
@@ -13837,7 +13843,7 @@ fn document_card(
                         if document_bar_button(
                             ui,
                             &palette,
-                            right_rect,
+                            save_rect,
                             base_id.with("save-as"),
                             &save_label,
                         )
@@ -13866,7 +13872,7 @@ fn document_card(
                 None if matches!(media.state, MediaState::Downloading) => {
                     let downloading = crate::i18n::gettext(view.locale, "Downloading…");
                     let font = theme::medium(13.0);
-                    let galley = ui.painter().layout_no_wrap(
+                    let galley = ui.painter().bidi_layout_no_wrap(
                         downloading.into_owned(),
                         font,
                         palette.secondary,
@@ -13947,7 +13953,7 @@ fn document_card(
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let response = if cut {
-        response.on_hover_text(file_name)
+        response.bidi_hover_text(file_name)
     } else {
         response
     };
@@ -17359,7 +17365,7 @@ END:VCARD"
         assert_eq!(estimated_height(&with_thumbnail, 900.0, false, 0), short);
         let start = "Winter 2027 price list, World of Toys ";
         let long = height(&start.repeat(2));
-        assert!(long > short && long < short + 19.0, "{short} and {long}");
+        assert_eq!(long, short + 19.0);
         assert_eq!(height(&start.repeat(20)), long);
     }
 
@@ -17404,6 +17410,7 @@ END:VCARD"
                             ..
                         } = &msg.content
                         {
+                            assert!(card_buttons(ui, view, &msg).is_empty());
                             let card = ui.scope(|ui| {
                                 document_card(
                                     ui,

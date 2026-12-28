@@ -182,6 +182,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     app,
                     &mut body,
                     shown.as_deref(),
+                    sent,
                     thumbnail,
                     stage,
                     &chat,
@@ -1314,14 +1315,9 @@ fn still(
                         .button(crate::i18n::gettext(app.locale, "Save as…"))
                         .clicked()
                     {
-                        let name = path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("attachment")
-                            .to_owned();
                         app.actions.push(Action::SaveAttachmentAs {
                             path: path.clone(),
-                            name,
+                            name: save_name(&path, false, sent, "image.png"),
                         });
                     }
                 },
@@ -1426,6 +1422,7 @@ fn video(
     app: &mut App,
     ui: &mut egui::Ui,
     path: Option<&Path>,
+    sent: Option<i64>,
     thumbnail: Option<&[u8]>,
     stage: Rect,
     chat: &str,
@@ -1518,14 +1515,9 @@ fn video(
             .min_width(180.0)
             .show_context(&response, |ui| {
                 if crate::ui::menu::item(ui, Some(Icon::Download), &save_label) {
-                    let name = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("video.mp4")
-                        .to_owned();
                     app.actions.push(Action::SaveAttachmentAs {
                         path: path.to_owned(),
-                        name,
+                        name: save_name(path, true, sent, "video.mp4"),
                     });
                 }
             });

@@ -845,10 +845,12 @@ your microphone and what is sent stay as they are.
 ### Group calls
 
 Group calls are experimental. A group's header has the same call buttons as
-a person's, a call to one of your groups rings here as any call does, and you
-can click **Add people** during an active one-to-one or group call to invite
-more contacts. Turning a one-to-one call into a group call clears any incoming
-audio warning from the original call. A call link in a
+a person's, and a call to one of your groups rings here as any call does.
+Choose **Add people** in an active one-to-one call to invite more contacts.
+After it becomes a group call, open **Participants** and choose **Add people**
+to invite someone else. In a call started from a group chat, **Participants**
+lets you ring people already invited. Turning a one-to-one call into a group
+call clears any incoming audio warning from the original call. A call link in a
 message (`call.whatsapp.com/voice/…` or `/video/…`) asks first,
 then joins that call with your microphone on, and your camera too for a
 `/video/` link. A group call you started on your phone does not ring here when

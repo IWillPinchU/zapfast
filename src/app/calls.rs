@@ -358,7 +358,7 @@ impl App {
         self.call_window_pinned = false;
         self.reset_call_add_people();
         self.drop_call_frames();
-        self.sync_call_tone();
+        self.follow_call_phase();
     }
 
     /// Whether this chat of the account on screen has the live call, which is

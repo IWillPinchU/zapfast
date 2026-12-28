@@ -3507,6 +3507,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
         let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
         let started = Instant::now() - Duration::from_secs(42);
         let mut active = update(7, CallPhase::Active);
         active.video = true;
@@ -3549,10 +3550,12 @@ mod tests {
         assert_eq!(app.call.as_ref().unwrap().generation, 7);
         assert!(sent(&mut commands).is_empty());
 
-        // Remote hang-up removes active strip banner cleanly.
+        // The remote hang-up keeps the farewell compact until dismissed.
         app.apply(Action::LeaveCallSurface, &ctx);
         app.handle_call_update(ended(7, CallOutcome::Answered));
         assert!(!app.call_live());
-        assert!(!app.call_surface_hidden);
+        assert!(app.call_floating());
+        app.apply(Action::DismissCallFarewell, &ctx);
+        assert!(!app.call_window_open());
     }
 }

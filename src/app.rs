@@ -13634,7 +13634,8 @@ impl App {
         self.tick_audio(ctx);
         self.tick_video(ctx);
         self.apply_actions(ctx);
-        let focused_now = !self.window_hidden
+        let focused_now = self.window_kind == WindowKind::Main
+            && !self.window_hidden
             && !self.app_lock.is_locked()
             && (self.window_focused || ctx.input(|input| input.viewport().focused) == Some(true));
         let now = Instant::now();
@@ -37434,6 +37435,29 @@ mod app_lock_tests {
         app.flush_pending_notifications(logout_after + READ_SYNC_GRACE + Duration::from_millis(10));
         assert_eq!(app.notifications.shown.len(), 1);
         assert_eq!(app.notifications.shown[0].body, "from first");
+    }
+
+    #[test]
+    fn a_focused_call_window_does_not_suppress_queued_chat_notifications() {
+        let mut app = unlocked_app();
+        let message = incoming(&mut app);
+        app.open_chat = Some(CHAT.into());
+        app.launch_untouched = false;
+        app.window_kind = super::WindowKind::Call;
+        app.window_focused = false;
+        app.queue_notification(CHAT, &message, Instant::now() - READ_SYNC_GRACE);
+        assert_eq!(app.pending_notifications.len(), 1);
+
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(true);
+        let mut output = ctx.run_ui(input, |ui| app.background_frame(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.notifications.shown.len(), 1);
     }
 
     #[test]

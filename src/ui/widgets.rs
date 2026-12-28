@@ -113,11 +113,25 @@ pub fn line(
     width: f32,
     max_rows: usize,
 ) -> Line {
+    line_aligned(ui, text, font, color, width, max_rows, Align::Min)
+}
+
+/// Lays out a bounded line or paragraph with the given row alignment.
+pub fn line_aligned(
+    ui: &Ui,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+    max_rows: usize,
+    halign: Align,
+) -> Line {
     let single = text.lines().next().unwrap_or_default();
     if max_rows == 1 && single.chars().any(bidi::is_strong_rtl) {
         return rtl_line(ui, text, single, font, color, width);
     }
     let mut job = egui::text::LayoutJob::default();
+    job.halign = halign;
     job.wrap.max_width = width;
     job.wrap.max_rows = max_rows;
     // Break anywhere for single-line ellipsis; wrap multi-line text at words.

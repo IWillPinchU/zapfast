@@ -13611,6 +13611,7 @@ fn attachment_name_width(card: f32) -> f32 {
 }
 
 const DOCUMENT_BAR_HEIGHT: f32 = 38.0;
+const DOCUMENT_ACTION_TEXT_SIZE: f32 = 13.5;
 
 /// Extracts the uppercase file extension (e.g. `PDF`, `DOCX`, `MSI`) for the
 /// document card badge and metadata line.
@@ -13701,13 +13702,16 @@ fn document_bar_button(
             .rect_filled(rect, CornerRadius::ZERO, palette.text.gamma_multiply(0.06));
     }
     theme::focus_outline(ui, response.id, rect.shrink(2.0), 4.0);
-    ui.painter().bidi_text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
+    let text = widgets::line(
+        ui,
         label,
-        theme::semibold(13.5),
+        theme::semibold(DOCUMENT_ACTION_TEXT_SIZE),
         palette.accent,
+        (rect.width() - 12.0).max(0.0),
+        1,
     );
+    let at = rect.center() - text.size() / 2.0;
+    ui.painter().galley(at, text.galley, palette.accent);
     response
 }
 
@@ -13742,17 +13746,34 @@ fn document_card(
         _ => detail_parts.join(" · "),
     };
     let name_width = attachment_name_width(card_width);
-    let name = widgets::line(
+    let alignment = if rtl { Align::Max } else { Align::Min };
+    let name = widgets::line_aligned(
         ui,
         file_name,
         theme::medium(14.0),
         palette.text,
         name_width,
         ATTACHMENT_NAME_ROWS,
+        alignment,
     );
     let cut = name.galley.elided;
     let rows = name.galley.rows.len().max(1) as f32;
     let taller = name.size().y * (rows - 1.0) / rows;
+    let openable = media
+        .path
+        .as_deref()
+        .is_some_and(crate::safety::can_open_attachment);
+    let open_label = crate::i18n::gettext(view.locale, "Open");
+    let save_label = crate::i18n::gettext(view.locale, "Save as…");
+    let stacked = openable
+        && [&open_label, &save_label].into_iter().any(|label| {
+            let text = ui.painter().bidi_layout_no_wrap(
+                label.to_string(),
+                theme::semibold(DOCUMENT_ACTION_TEXT_SIZE),
+                palette.accent,
+            );
+            text.size().x + 13.0 > card_width / 2.0
+        });
 
     let mut body_rect = Rect::NOTHING;
     let mut manual_download = false;
@@ -13776,12 +13797,10 @@ fn document_card(
                             ui.spacing_mut().item_spacing.x = 0.0;
                             document_badge(ui, &palette, ext.as_deref());
                             ui.add_space(10.0);
-                            let alignment = if rtl { Align::Max } else { Align::Min };
                             ui.with_layout(Layout::top_down(alignment), |ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.set_width(name_width);
-                                let (_, rect) = ui.allocate_space(name.size());
-                                name.paint(ui, rect.min, palette.text);
+                                name.show(ui, palette.text);
                                 theme::text(
                                     ui,
                                     &detail_text,
@@ -13801,26 +13820,37 @@ fn document_card(
             ui.painter()
                 .rect_filled(line_rect, CornerRadius::ZERO, palette.outline);
 
-            let (bar_rect, _) =
-                ui.allocate_exact_size(vec2(card_width, DOCUMENT_BAR_HEIGHT - 1.0), Sense::hover());
+            let rows = if stacked { 2.0 } else { 1.0 };
+            let (bar_rect, _) = ui.allocate_exact_size(
+                vec2(card_width, DOCUMENT_BAR_HEIGHT * rows - 1.0),
+                Sense::hover(),
+            );
             let base_id = ui.scope_id().with(("doc-bar", &message.id));
             match &media.path {
                 Some(path) => {
                     let save_name = attachment_name(&message.content, message.timestamp, path);
-                    let openable = crate::safety::can_open_attachment(path);
-                    let save_label = crate::i18n::gettext(view.locale, "Save as…");
                     if openable {
-                        let mid_x = bar_rect.center().x;
-                        let left_rect =
-                            Rect::from_min_max(bar_rect.min, pos2(mid_x - 0.5, bar_rect.max.y));
-                        let right_rect =
-                            Rect::from_min_max(pos2(mid_x + 0.5, bar_rect.min.y), bar_rect.max);
-                        let (open_rect, save_rect) = if rtl {
-                            (right_rect, left_rect)
+                        let divider = Stroke::new(1.0, palette.outline);
+                        let (open_rect, save_rect) = if stacked {
+                            let mid = bar_rect.center().y;
+                            ui.painter().hline(bar_rect.x_range(), mid, divider);
+                            (
+                                bar_rect.with_max_y(mid - 0.5),
+                                bar_rect.with_min_y(mid + 0.5),
+                            )
                         } else {
-                            (left_rect, right_rect)
+                            let mid = bar_rect.center().x;
+                            let left =
+                                Rect::from_min_max(bar_rect.min, pos2(mid - 0.5, bar_rect.max.y));
+                            let right =
+                                Rect::from_min_max(pos2(mid + 0.5, bar_rect.min.y), bar_rect.max);
+                            ui.painter().vline(
+                                mid,
+                                (bar_rect.top() + 8.0)..=(bar_rect.bottom() - 8.0),
+                                divider,
+                            );
+                            if rtl { (right, left) } else { (left, right) }
                         };
-                        let open_label = crate::i18n::gettext(view.locale, "Open");
                         if document_bar_button(
                             ui,
                             &palette,
@@ -13832,14 +13862,6 @@ fn document_card(
                         {
                             actions.push(Action::OpenFile(path.clone()));
                         }
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(
-                                pos2(mid_x - 0.5, bar_rect.top() + 8.0),
-                                pos2(mid_x + 0.5, bar_rect.bottom() - 8.0),
-                            ),
-                            CornerRadius::ZERO,
-                            palette.outline,
-                        );
                         if document_bar_button(
                             ui,
                             &palette,
@@ -17380,7 +17402,7 @@ END:VCARD"
         std::fs::write(&pdf, b"pdf").unwrap();
         std::fs::write(&msi, b"msi").unwrap();
 
-        let render = |path: Option<PathBuf>, file_name: &str, thumbnail: Option<Vec<u8>>| {
+        let render = |path: Option<PathBuf>, file_name: &str, thumbnail: Option<Vec<u8>>, width| {
             let mut labels = Vec::new();
             let mut height = 0.0;
             with_still_view(|view| {
@@ -17419,7 +17441,7 @@ END:VCARD"
                                     media,
                                     file_name,
                                     *pages,
-                                    280.0,
+                                    width,
                                     &mut actions,
                                 );
                             });
@@ -17428,10 +17450,21 @@ END:VCARD"
                     },
                 );
                 out.textures_delta.clear();
-                labels = out
-                    .platform_output
-                    .accesskit_update
-                    .unwrap()
+                let tree = out.platform_output.accesskit_update.unwrap();
+                if width < 100.0 {
+                    let bounds = |label| {
+                        tree.nodes
+                            .iter()
+                            .find_map(|(_, node)| {
+                                (node.label() == Some(label))
+                                    .then(|| node.bounds())
+                                    .flatten()
+                            })
+                            .expect("both document actions are visible")
+                    };
+                    assert!(bounds("Open").y1 <= bounds("Save as…").y0);
+                }
+                labels = tree
                     .nodes
                     .into_iter()
                     .filter_map(|(_, node)| node.label().map(str::to_owned))
@@ -17441,11 +17474,11 @@ END:VCARD"
             (height, labels)
         };
 
-        let (_, pending) = render(None, "report.pdf", None);
+        let (_, pending) = render(None, "report.pdf", None, 280.0);
         assert!(pending.contains(&"Download".to_owned()), "got {pending:?}");
         assert!(!pending.contains(&"Open".to_owned()), "got {pending:?}");
 
-        let (height, openable) = render(Some(pdf.clone()), "report.pdf", None);
+        let (height, openable) = render(Some(pdf.clone()), "report.pdf", None, 280.0);
         assert!(openable.contains(&"Open".to_owned()), "got {openable:?}");
         assert!(
             openable.contains(&"Save as…".to_owned()),
@@ -17453,11 +17486,18 @@ END:VCARD"
         );
 
         assert_eq!(
-            render(Some(pdf), "report.pdf", Some(vec![0xff, 0xd8])),
+            render(
+                Some(pdf.clone()),
+                "report.pdf",
+                Some(vec![0xff, 0xd8]),
+                280.0
+            ),
             (height, openable)
         );
 
-        let (_, blocked) = render(Some(msi), "installer.msi", None);
+        render(Some(pdf), "report.pdf", None, 90.0);
+
+        let (_, blocked) = render(Some(msi), "installer.msi", None, 280.0);
         assert!(!blocked.contains(&"Open".to_owned()), "got {blocked:?}");
         assert!(blocked.contains(&"Save as…".to_owned()), "got {blocked:?}");
     }
